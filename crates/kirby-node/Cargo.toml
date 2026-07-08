@@ -201,3 +201,9 @@ hyper-util = "0.1"
 # TEST-ONLY (the daemon never embeds a mint); only the fakewallet + sqlite
 # features, to keep the cln/lnd/ldk/bitcoind backends out of the build.
 cdk-mintd = { workspace = true }
+# nostr-relay-builder runs a REAL in-process websocket relay (LocalRelay) in the
+# relay-reconnect teeth (tests/spawn_sub_reconnect.rs), so the deaf-node fix is proven
+# over the actual wire: kill/restart the relay, force a REQ-rejecting CLOSED, and assert
+# the subscription re-arms. TEST-ONLY; version tracks nostr-sdk (0.44). No default
+# features (no TLS roots needed for ws://127.0.0.1).
+nostr-relay-builder = { version = "0.44", default-features = false }
