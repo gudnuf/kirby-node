@@ -43,7 +43,7 @@ See [Spawn an agent over NOSTR](./spawn-over-nostr.md).
 | Spawn control-plane | on; **operators OPEN** (any signer, logs a loud warning), `image_allowlist = ["kirby-genome"]` (the blessed genome **admission token** — see note) | `[fleet.spawn] operators` / `image_allowlist` |
 | Static agents | none (`fleet.tenants` empty) -- agents arrive via spawn | `[[fleet.tenants]]` |
 | Agent brain (the spawned-tenant template) | `workload = capable`, `brain.backend = routstr_key`, `node_url = https://api.routstr.com`, `model = granite-4.1-8b`; `api_key_path` **empty** (the funding key is provided at spawn, never baked) | `[brain]` |
-| Compute rent | `mem_sats_per_mib_sec = 0` -- agents die only from real inference spend, not a synthetic compute meter | `[meter]` |
+| Compute rent | fully zeroed: `mem_sats_per_mib_sec = 0`, `cpu_sats_per_usec_num = 0`, `egress_sats_per_byte_num = 0` -- agents die only from real inference spend, not a synthetic compute meter | `[meter]` |
 | Run ceiling | lifted for fleet tenants (no 600s wall) | `max_run_secs` |
 | Stale spawn requests | dropped after 1 hour (`request_max_age_secs = 3600`) | `[fleet.spawn]` |
 

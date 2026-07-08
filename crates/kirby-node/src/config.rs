@@ -1697,7 +1697,8 @@ impl Default for KirbyConfig {
     /// inherit (via `derive_tenant_config`), NOT a workload the host itself runs: `workload =
     /// capable` + `brain = routstr_key` (endpoint `https://api.routstr.com`, model
     /// `granite-4.1-8b`) with an EMPTY `api_key_path` (the funding is spawn-provided, M5), a
-    /// zeroed memory rent so an agent dies only from real inference spend (M6), and a lifted 24h
+    /// fully zeroed compute meter (mem + cpu + egress) so an agent dies only from real inference
+    /// spend (M6), and a lifted 24h
     /// run ceiling (M6). The host validates as [`ConfigRole::FleetHost`], which skips the brain
     /// money-path checks the empty template would otherwise trip.
     ///
@@ -1725,10 +1726,15 @@ impl Default for KirbyConfig {
             // Deny-by-default: the zero-config template does NOT open the egress door.
             egress: EgressConfig::default(),
             agent: AgentConfig::default(),
-            // M6: mem rent = 0 (die only from real inference spend); cpu/egress stay at the
-            // live-config defaults (1/1000, 1/1) — only memory is zeroed.
+            // M6: synthetic compute rent fully zeroed — mem, cpu, AND egress — so a spawned
+            // agent dies ONLY from real inference spend. (Numerator = 0 zeroes each num/den
+            // rate; the dens keep their defaults.) At the standard cpu rate (1/1000 ≈ 1000
+            // sat/s allocation-billed on VZ) a real agent rent-deaths in ~48s — the exact
+            // failure mode the zero-config template exists to prevent.
             meter: MeterRatesConfig {
+                cpu_sats_per_usec_num: 0,
                 mem_sats_per_mib_sec: 0,
+                egress_sats_per_byte_num: 0,
                 ..MeterRatesConfig::default()
             },
             mode: RunMode::default(),
@@ -3732,12 +3738,13 @@ mod tests {
         assert!(cfg.fleet.spawn.operators.is_empty(), "operators OPEN by default");
         assert!(cfg.fleet.tenants.is_empty(), "a zero-config node hosts no static agent");
 
-        // M6: memory rent zeroed (die from real inference spend only); cpu + egress rates KEPT at
-        // their live-config defaults; the 600s wall lifted for the tenants that inherit this base.
+        // M6: the WHOLE synthetic compute meter zeroed — mem, cpu, AND egress rates — so a
+        // spawned agent dies ONLY from real inference spend; the 600s wall lifted for the
+        // tenants that inherit this base. (Numerator = 0 makes each rate 0 regardless of den.)
         assert_eq!(cfg.meter.mem_sats_per_mib_sec, 0, "mem rent zeroed (M6)");
-        assert_eq!(cfg.meter.cpu_sats_per_usec_num, 1);
+        assert_eq!(cfg.meter.cpu_sats_per_usec_num, 0, "cpu rent zeroed (M6)");
         assert_eq!(cfg.meter.cpu_sats_per_usec_den, 1000);
-        assert_eq!(cfg.meter.egress_sats_per_byte_num, 1);
+        assert_eq!(cfg.meter.egress_sats_per_byte_num, 0, "egress rent zeroed (M6)");
         assert_eq!(cfg.meter.egress_sats_per_byte_den, 1);
         assert_eq!(cfg.max_run_secs, Some(DEFAULT_FLEET_MAX_RUN_SECS), "wall lifted to 24h (M6)");
 
