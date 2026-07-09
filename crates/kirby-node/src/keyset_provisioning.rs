@@ -1007,7 +1007,11 @@ impl PlacementManifest {
     /// 2-of-3 that means one share per distinct holder). NOTE: distinct ADDRESSES guarantees
     /// distinct ENDPOINTS; that those endpoints are distinct PHYSICAL hosts is the operator's
     /// config-roster responsibility (this layer cannot see physical placement).
-    fn validate_shape(&self) -> anyhow::Result<()> {
+    ///
+    /// pub(crate) so provisioning WRAPPERS (e.g. the relay-transport entry point) can reject a
+    /// malformed manifest BEFORE opening any transport (fail before side effects), not only at
+    /// the inner `provision_keyset_distributed` gate.
+    pub(crate) fn validate_shape(&self) -> anyhow::Result<()> {
         if self.holders.len() != SHARE_COUNT as usize {
             anyhow::bail!(
                 "placement manifest needs exactly {SHARE_COUNT} holders (one per share), got {}",

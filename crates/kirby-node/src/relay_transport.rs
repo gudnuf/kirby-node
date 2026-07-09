@@ -1421,6 +1421,11 @@ pub fn provision_distributed_over_relay<C: RelayConn>(
         &crate::keyset_provisioning::HolderPlacement,
     ) -> anyhow::Result<C>,
 ) -> anyhow::Result<crate::frost_identity::FrostIdentity> {
+    // SHAPE FIRST (fail before side effects): a malformed manifest passed directly (not via
+    // `placement_from_roster`) must be rejected BEFORE any relay connection or preflight query,
+    // not only at the inner `provision_keyset_distributed` gate.
+    placement.validate_shape()?;
+
     // DISTINCT HOLDERS, not merely distinct address STRINGS (codex P1): `pk@relay1` and
     // `pk@relay2` pass the manifest's string-distinctness check but name ONE holder transport
     // key -- shipping both would put 2 (>= MIN_SIGNERS) shares behind one endpoint, collapsing
@@ -3269,6 +3274,55 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&keystore);
         println!("PROVISION-DISTRIBUTED DUP-HOLDER PASS: pk@relay1 + pk@relay2 refused before any side effect");
+    }
+
+    /// SHAPE-FIRST (codex P3): a MALFORMED manifest passed directly to the wrapper (here: a
+    /// duplicate LABEL over distinct pubkeys, which the dup-pubkey check alone would not catch
+    /// first) is rejected BEFORE any relay connection or preflight -- the wire log stays empty.
+    #[test]
+    fn provision_distributed_rejects_a_malformed_manifest_before_any_wire_activity() {
+        use crate::keyset_provisioning::{HolderPlacement, PlacementManifest};
+
+        let relay = InMemoryRelay::new();
+        let dealer = Keys::generate();
+        let pks: Vec<String> =
+            (0..3).map(|_| Keys::generate().public_key().to_hex()).collect();
+        let manifest = PlacementManifest {
+            holders: vec![
+                HolderPlacement {
+                    identifier: 1,
+                    label: "holder-1".into(),
+                    address: format!("{}@ws://r1", pks[0]),
+                },
+                HolderPlacement {
+                    identifier: 2,
+                    // DUPLICATE label (distinct pubkey): malformed shape.
+                    label: "holder-1".into(),
+                    address: format!("{}@ws://r2", pks[1]),
+                },
+                HolderPlacement {
+                    identifier: 3,
+                    label: "holder-3".into(),
+                    address: format!("{}@ws://r3", pks[2]),
+                },
+            ],
+        };
+        let keystore = temp_keystore_base("pd-shape-anchor");
+        let result = provision_distributed_over_relay(
+            &keystore,
+            AGENT,
+            &dealer,
+            &manifest,
+            Duration::from_millis(400),
+            |_| Ok(relay.endpoint(dealer.public_key())),
+        );
+        assert!(result.is_err(), "a malformed (duplicate-label) manifest must be refused");
+        assert!(
+            relay.wire_snapshot().is_empty(),
+            "the shape refusal must happen BEFORE any wire activity"
+        );
+        let _ = std::fs::remove_dir_all(&keystore);
+        println!("PROVISION-DISTRIBUTED SHAPE-FIRST PASS: malformed manifest refused with an empty wire log");
     }
 
     /// SENDER-AUTH ON HOLDER REPLIES (codex P1): a `RemoteShareSink` must accept ACK/attestation
