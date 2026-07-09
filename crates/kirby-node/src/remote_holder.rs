@@ -120,6 +120,18 @@ pub const ROUND_ECDH_CONTRIBUTION: u8 = 21;
 /// signer's routes.
 pub const ROUND_ECDH_REFUSAL: u8 = 22;
 
+/// Round discriminant: LOCAL-ONLY subscription-death poison (coordinator actor -> its OWN in-flight
+/// reply routes; next-free after the probe rounds 12/13). NEVER crosses the wire: when the relay
+/// answers the coordinator's co-sign REQ with `CLOSED` (the deaf-subscription bug class -- the pool
+/// REMOVES the subscription client-side and no reconnect re-arms it), the hub actor injects ONE
+/// frame with this round into every in-flight reply channel so a ceremony blocked in
+/// [`crate::relay_transport::RelayHolderTransport`]'s `recv` fails IMMEDIATELY with the typed
+/// [`crate::relay_transport::CosignSubscriptionClosed`] error (loud + bounded) instead of stalling
+/// out its wire timeout (or the ~110s socket floor) on a reply that can no longer arrive. The actor
+/// DROPS any WIRE frame claiming this round (it is not a protocol round), so a peer cannot inject
+/// the poison. Payload: the relay's CLOSED message (UTF-8, diagnostic only).
+pub const ROUND_SUB_CLOSED: u8 = 14;
+
 /// The round-2 SIGN REQUEST envelope (coordinator -> holder). Sent as the payload of a
 /// [`ROUND_PACKAGE`] event so the holder receives BOTH the assembled `SigningPackage` AND
 /// the typed [`CoSignRequest`] it must independently re-reconstruct + equality-check (the

@@ -85,6 +85,39 @@ use crate::remote_holder::{HolderTransport, HolderTransportFactory, RemoteHolder
 /// under a second; this generous bound tolerates a slow relay without hanging a ceremony.
 pub const DEFAULT_WIRE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The TYPED, BOUNDED error a co-sign participant surfaces when the relay CLOSED its co-sign
+/// subscription (the deaf-subscription bug class: `nostr-relay-pool` 0.44 REMOVES a CLOSED
+/// subscription client-side and no reconnect ever re-arms it -- see
+/// [`crate::nerve::SubscriptionRearmer`]). Co-sign frames are EPHEMERAL, so a deaf subscription
+/// means in-flight replies are LOST, not delayed: the ceremony must fail LOUDLY and immediately,
+/// never stall out wire timeouts (or the ~110s socket floor) on frames that can no longer arrive.
+///
+/// Surfaced in two places, both downcastable through `anyhow`:
+///   * [`NostrRelayConn::next_event`] returns it when the relay CLOSEs this connection's
+///     subscription (after immediately re-arming the same-id REQ -- the CLOSED-bounce).
+///   * [`RelayHolderTransport::recv`] returns it when the hub actor poisoned the in-flight reply
+///     routes ([`crate::remote_holder::ROUND_SUB_CLOSED`]) on that same CLOSED.
+/// The hub actor and the holder-server loop treat it as NON-fatal (poison / log + keep looping,
+/// the connection re-armed itself); only a real connection death still tears them down.
+#[derive(Debug, Clone)]
+pub struct CosignSubscriptionClosed {
+    /// The relay's CLOSED message (diagnostic).
+    pub relay_message: String,
+}
+
+impl std::fmt::Display for CosignSubscriptionClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the relay CLOSED the co-sign subscription (deaf until re-armed; in-flight ceremony \
+             replies are lost): {}",
+            self.relay_message
+        )
+    }
+}
+
+impl std::error::Error for CosignSubscriptionClosed {}
+
 /// Session-scoped inbound PROBE-reply routing: (holder transport pubkey, probe session id) -> that
 /// probe's reply channel. Held separately from the signer's per-holder `routes` so a probe and a
 /// live ceremony can never clobber each other (the F2 non-mutating routing fix); see
@@ -715,6 +748,17 @@ async fn coordinator_actor<C: RelayConn>(
                             if frame_agent != agent_id {
                                 continue; // a frame for another agent on the shared relay
                             }
+                            // The subscription-death poison round is LOCAL-ONLY (this actor
+                            // injects it below on a relay-sent CLOSED): a WIRE frame claiming it
+                            // is dropped so a peer can never fail our ceremonies by sending it.
+                            if cosign.round == crate::remote_holder::ROUND_SUB_CLOSED {
+                                tracing::warn!(
+                                    sender = %sender.to_hex(),
+                                    "co-sign coordinator: dropped a WIRE frame claiming the \
+                                     local-only ROUND_SUB_CLOSED poison round"
+                                );
+                                continue;
+                            }
                             // A ROUND_PROBE_ACK is a takeover-admission liveness reply: demux it to
                             // its SESSION-SCOPED probe route (keyed by (sender, session_id)) so it can
                             // neither clobber nor be clobbered by the memoized signer's per-holder
@@ -750,10 +794,70 @@ async fn coordinator_actor<C: RelayConn>(
                         Err(e) => tracing::warn!(error = %e, "co-sign coordinator: dropped an undecodable reply frame"),
                     }
                 }
-                Err(_) => break, // connection closed
+                Err(e) => {
+                    // A relay-sent CLOSED on the co-sign subscription (typed; the conn already
+                    // bounced the same-id re-REQ) is NON-fatal to the hub: POISON every in-flight
+                    // reply route so a ceremony blocked in `recv` fails NOW with the typed loud
+                    // error (its ephemeral replies are lost, not delayed), then keep looping on
+                    // the re-armed subscription. The routes themselves stay registered -- the
+                    // memoized signer keeps working once the subscription is live again. Any
+                    // OTHER error is a real connection death: tear down as before.
+                    if let Some(closed) = e.downcast_ref::<CosignSubscriptionClosed>() {
+                        poison_inflight_routes(&routes, &probe_routes, &ecdh_routes, closed);
+                        continue;
+                    }
+                    break; // connection closed
+                }
             },
         }
     }
+}
+
+/// Inject one LOCAL-ONLY [`crate::remote_holder::ROUND_SUB_CLOSED`] frame into every in-flight
+/// reply route (signing per-holder + session-scoped probe + session-scoped ECDH), waking every
+/// blocked [`RelayHolderTransport::recv`] IMMEDIATELY with the typed
+/// [`CosignSubscriptionClosed`] error. Called by the coordinator actor when the relay CLOSEd the
+/// co-sign subscription: the in-flight ceremonies' ephemeral replies are LOST (the sub was deaf
+/// when they were published), so failing them loudly + instantly is strictly better than letting
+/// each wire stall out its timeout. A closed receiver (no ceremony blocked) is harmless.
+fn poison_inflight_routes(
+    routes: &Arc<Mutex<HashMap<PublicKey, StdSender<CoSignEvent>>>>,
+    probe_routes: &ProbeRoutes,
+    ecdh_routes: &EcdhRoutes,
+    closed: &CosignSubscriptionClosed,
+) {
+    let payload = closed.relay_message.clone().into_bytes();
+    let poison = |session_id: u64| CoSignEvent {
+        session_id,
+        from: crate::remote_holder::coordinator_id(),
+        round: crate::remote_holder::ROUND_SUB_CLOSED,
+        payload: payload.clone(),
+    };
+    let mut poisoned = 0usize;
+    if let Ok(map) = routes.lock() {
+        for tx in map.values() {
+            let _ = tx.send(poison(0));
+            poisoned += 1;
+        }
+    }
+    if let Ok(map) = probe_routes.lock() {
+        for ((_, session_id), tx) in map.iter() {
+            let _ = tx.send(poison(*session_id));
+            poisoned += 1;
+        }
+    }
+    if let Ok(map) = ecdh_routes.lock() {
+        for ((_, session_id), tx) in map.iter() {
+            let _ = tx.send(poison(*session_id));
+            poisoned += 1;
+        }
+    }
+    tracing::warn!(
+        routes = poisoned,
+        relay_message = %closed.relay_message,
+        "co-sign coordinator: relay CLOSED the subscription mid-stream; poisoned the in-flight \
+         reply routes (ceremonies fail loudly + bounded) and continuing on the re-armed subscription"
+    );
 }
 
 /// The per-holder sync [`HolderTransport`] handle into a [`CoordinatorRelayHub`]. `send`
@@ -832,6 +936,21 @@ impl HolderTransport for RelayHolderTransport {
             .map_err(|_| anyhow::anyhow!("relay holder transport reply channel poisoned"))?;
         match rx.recv_timeout(self.timeout) {
             Ok(mut event) => {
+                // The subscription-death poison (LOCAL-ONLY, injected by the hub actor when the
+                // relay CLOSEd the co-sign subscription; a wire frame claiming this round never
+                // reaches a route): the reply this recv awaits was published to a DEAF
+                // subscription and is LOST (co-sign frames are ephemeral). Fail the ceremony NOW
+                // with the typed loud error -- bounded, never the wire timeout / ~110s stall.
+                if event.round == crate::remote_holder::ROUND_SUB_CLOSED {
+                    return Err(anyhow::Error::new(CosignSubscriptionClosed {
+                        relay_message: String::from_utf8_lossy(&event.payload).into_owned(),
+                    })
+                    .context(format!(
+                        "the co-sign reply from holder {} cannot arrive: the relay CLOSED the \
+                         coordinator's subscription mid-ceremony (re-armed; retry the ceremony)",
+                        self.holder_pubkey.to_hex()
+                    )));
+                }
                 // Open a sealed ECDH contribution (see `seal_ecdh_contribution`): decrypt
                 // coordinator<-holder before it reaches DLEQ-verify/aggregate. Every other round is
                 // plaintext (a signing share / refusal carries no secret). A decrypt failure is an
@@ -923,6 +1042,16 @@ pub async fn run_holder_server<C: RelayConn>(
                     }
                 }
                 Err(e) => {
+                    // A relay-sent CLOSED on the holder's subscription is NON-fatal (the conn
+                    // already bounced the same-id re-REQ; solicits lost while deaf surface as the
+                    // coordinator's wire timeout + retry). Only a real connection death stops.
+                    if e.downcast_ref::<CosignSubscriptionClosed>().is_some() {
+                        tracing::warn!(
+                            agent_id, error = %e,
+                            "co-sign holder server: relay CLOSED the subscription; re-armed and continuing"
+                        );
+                        continue;
+                    }
                     tracing::warn!(error = %e, "co-sign holder server: connection closed, stopping");
                     break;
                 }
@@ -2072,6 +2201,28 @@ pub struct NostrRelayConn {
     ready: tokio::sync::OnceCell<()>,
     /// Recently-seen event ids for cross-relay dedup.
     seen: Mutex<SeenEvents>,
+    /// This connection's STABLE subscription id (derived from `me`; see [`Self::ensure_ready`]).
+    /// Retained by the OWNER (this conn) because the pool forgets a CLOSED-removed subscription
+    /// client-side -- the deaf-subscription fix needs the id + filter to re-arm.
+    sub_id: SubscriptionId,
+    /// How often the persistent subscription is re-armed (the deaf-node fix, mirroring
+    /// [`crate::nerve::SUBSCRIPTION_REARM_SECS`]). Overridable for tests via
+    /// [`Self::with_rearm_interval`].
+    rearm_interval: Duration,
+    /// The re-arm state (the retained filter + rearmer + tick), initialized by `ensure_ready` and
+    /// driven inside [`Self::next_event`]'s select loop (the only long-lived await on this conn).
+    rearm: tokio::sync::Mutex<Option<RearmState>>,
+}
+
+/// The deaf-subscription re-arm state a [`NostrRelayConn`] drives from inside `next_event`:
+/// the shared [`crate::nerve::SubscriptionRearmer`] (owner-retained id + filter, idempotent
+/// same-id re-REQ) on a periodic tick, plus a rate limit on the immediate CLOSED-bounce.
+struct RearmState {
+    rearmer: crate::nerve::SubscriptionRearmer,
+    tick: tokio::time::Interval,
+    /// When the last CLOSED-bounce re-arm fired (rate-limits a relay that CLOSEs every re-REQ so
+    /// the bounce cannot spin; the periodic tick recovers regardless).
+    last_bounce: Option<tokio::time::Instant>,
 }
 
 impl NostrRelayConn {
@@ -2086,13 +2237,29 @@ impl NostrRelayConn {
         let client = Client::builder().build();
         let notifications = client.notifications();
         Ok(Self {
+            // The STABLE subscription id (derived from `me`): re-subscribing -- from a cancelled
+            // init retry, the pool's reconnect resubscribe, the periodic re-arm, or the
+            // CLOSED-bounce -- always re-REQs the SAME id (idempotent replace, never a second
+            // long-lived subscription). Owner-retained here because a CLOSED removes it from the
+            // pool's own view.
+            sub_id: SubscriptionId::new(format!("kirby-frost-cosign-{}", me.to_hex())),
             me,
             relays,
             client,
             notifications: tokio::sync::Mutex::new(notifications),
             ready: tokio::sync::OnceCell::new(),
             seen: Mutex::new(SeenEvents::default()),
+            rearm_interval: Duration::from_secs(crate::nerve::SUBSCRIPTION_REARM_SECS),
+            rearm: tokio::sync::Mutex::new(None),
         })
+    }
+
+    /// Override the periodic subscription re-arm interval (the deaf-node fix's cadence; default
+    /// [`crate::nerve::SUBSCRIPTION_REARM_SECS`]). Tests shrink it so recovery is observable in
+    /// seconds; production keeps the default. Must be called BEFORE first use (builder-style).
+    pub fn with_rearm_interval(mut self, interval: Duration) -> Self {
+        self.rearm_interval = interval;
+        self
     }
 
     /// Bind a connection from a holder-address token (`<pubkey_hex>@<relay_csv>`): subscribe
@@ -2146,14 +2313,33 @@ impl NostrRelayConn {
                         Kind::from(kirby_proto::KIND_KIRBY_SHARE),
                     ])
                     .pubkey(self.me);
-                // A STABLE subscription id (derived from `me`): re-subscribing -- whether from a
-                // cancelled-then-retried init or the pool's auto-resubscribe on reconnect -- reuses the
-                // SAME id (an idempotent re-REQ), so it never stacks a second long-lived subscription.
-                let sub_id = SubscriptionId::new(format!("kirby-frost-cosign-{}", self.me.to_hex()));
+                // The STABLE owner-retained subscription id (see `new`): re-subscribing -- whether
+                // from a cancelled-then-retried init, the pool's auto-resubscribe on reconnect, the
+                // periodic re-arm, or the CLOSED-bounce -- reuses the SAME id (an idempotent
+                // re-REQ), so it never stacks a second long-lived subscription.
                 self.client
-                    .subscribe_with_id(sub_id, filter, None)
+                    .subscribe_with_id(self.sub_id.clone(), filter.clone(), None)
                     .await
                     .context("NostrRelayConn: subscribe #p=me + transport kinds")?;
+                // Arm the DEAF-SUBSCRIPTION fix (see `nerve::SubscriptionRearmer` + the CLOSED
+                // handling in `next_event`): retain the id + filter so this conn can re-arm the
+                // subscription the pool forgets on a relay-sent CLOSED. Driven from inside
+                // `next_event` (the conn's only long-lived await).
+                let mut tick = tokio::time::interval(self.rearm_interval);
+                // The first `Interval` tick completes immediately; consume it so the periodic
+                // re-arm starts one full interval AFTER the subscribe above (which just ran).
+                tick.tick().await;
+                *self.rearm.lock().await = Some(RearmState {
+                    rearmer: crate::nerve::SubscriptionRearmer::new(
+                        "co-sign transport",
+                        self.client.clone(),
+                        self.sub_id.clone(),
+                        filter,
+                    )
+                    .await,
+                    tick,
+                    last_bounce: None,
+                });
                 Ok::<(), anyhow::Error>(())
             })
             .await
@@ -2185,8 +2371,27 @@ impl RelayConn for NostrRelayConn {
     async fn next_event(&self) -> anyhow::Result<Event> {
         self.ensure_ready().await?;
         let mut rx = self.notifications.lock().await;
+        // The DEAF-SUBSCRIPTION fix rides in here because `next_event` is this conn's only
+        // long-lived await (the hub/holder actor loops on it): the periodic tick re-arms the
+        // subscription (idempotent same-id re-REQ; recovers even the CLOSED-removed case the pool
+        // itself never re-arms), and a relay-sent CLOSED for OUR sub id is surfaced as the typed
+        // [`CosignSubscriptionClosed`] error (after an immediate, rate-limited bounce re-arm) so a
+        // ceremony blocked on a now-lost ephemeral reply fails LOUDLY instead of stalling.
+        let mut rearm_guard = self.rearm.lock().await;
+        let rearm = rearm_guard
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("NostrRelayConn rearm state missing after ensure_ready"))?;
         loop {
-            match rx.recv().await {
+            let notification = tokio::select! {
+                // Both arms are cancel-safe: `Interval::tick` re-arms itself, and a broadcast
+                // `recv` cancelled before completion delivers nothing.
+                _ = rearm.tick.tick() => {
+                    rearm.rearmer.tick().await;
+                    continue;
+                }
+                res = rx.recv() => res,
+            };
+            match notification {
                 Ok(RelayPoolNotification::Event { event, .. }) => {
                     // Cross-relay dedup by id (the SAME frame arrives once per relay). NEVER
                     // inspect the payload -- the carrier stays opaque. There is NO await between
@@ -2204,6 +2409,40 @@ impl RelayConn for NostrRelayConn {
                 }
                 Ok(RelayPoolNotification::Shutdown) => {
                     anyhow::bail!("NostrRelayConn: relay pool shut down");
+                }
+                // A relay-sent CLOSED for OUR subscription: the pool has just REMOVED it
+                // client-side (nostr-relay-pool 0.44 `HandleClosedMsg::Remove` for most
+                // machine-readable prefixes) and will NEVER re-arm it -- the deaf-subscription bug
+                // class. Co-sign frames are EPHEMERAL, so replies in flight are LOST, not delayed.
+                // Two duties, in order:
+                //   1. BOUNCE: immediately re-arm the same-id REQ (rate-limited so a relay that
+                //      CLOSEs every re-REQ cannot spin us; the periodic tick recovers regardless).
+                //   2. FAIL LOUDLY: surface the typed error so the owner (the hub actor) can fail
+                //      in-flight ceremonies NOW (bounded) instead of letting them stall out wire
+                //      timeouts on replies that will never arrive.
+                Ok(RelayPoolNotification::Message {
+                    message: RelayMessage::Closed { subscription_id, message },
+                    ..
+                }) if subscription_id.as_ref() == &self.sub_id => {
+                    let now = tokio::time::Instant::now();
+                    let bounce_due = rearm
+                        .last_bounce
+                        .map(|t| now.duration_since(t) >= Duration::from_secs(1))
+                        .unwrap_or(true);
+                    if bounce_due {
+                        rearm.last_bounce = Some(now);
+                        rearm.rearmer.tick().await;
+                    }
+                    tracing::warn!(
+                        sub = %self.sub_id,
+                        relay_message = %message,
+                        bounced = bounce_due,
+                        "NostrRelayConn: the relay CLOSED the co-sign subscription; re-armed and \
+                         surfacing the typed loud failure to in-flight ceremonies"
+                    );
+                    return Err(anyhow::Error::new(CosignSubscriptionClosed {
+                        relay_message: message.to_string(),
+                    }));
                 }
                 // EOSE / OK / other relay messages are not a delivery -- keep waiting.
                 Ok(RelayPoolNotification::Message { .. }) => {}
@@ -4127,5 +4366,299 @@ mod tests {
         drop(forwarder);
         drop(relay);
         println!("RELAYCONN-HALFOPEN PASS: a blackholed (sockets-held-open) half-open socket was surfaced by the 55s keepalive ping; the pool reconnected + auto-resubscribed and a post-blackhole frame landed");
+    }
+
+    // ---- The CLOSED-bounce teeth: a relay-sent CLOSED on the co-sign REQ must FAIL loudly ----
+    // ---- (typed + bounded) and RECOVER on re-arm -- never a silent deaf stall.             ----
+
+    /// A scripted [`RelayConn`] for the CLOSED-poison tooth: `next_event` yields frames pushed by
+    /// the test, or a typed [`CosignSubscriptionClosed`] error on demand (modeling exactly what
+    /// [`NostrRelayConn::next_event`] surfaces when the relay CLOSEs the co-sign subscription).
+    /// `publish` succeeds silently (outbound is not under test here).
+    struct ClosingConn {
+        rx: tokio::sync::Mutex<UnboundedReceiver<Result<Event, CosignSubscriptionClosed>>>,
+    }
+
+    impl RelayConn for ClosingConn {
+        async fn publish(&self, _event: Event) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn next_event(&self) -> anyhow::Result<Event> {
+            match self.rx.lock().await.recv().await {
+                Some(Ok(ev)) => Ok(ev),
+                Some(Err(closed)) => Err(anyhow::Error::new(closed)),
+                None => anyhow::bail!("scripted conn drained"),
+            }
+        }
+    }
+
+    /// ★ CLOSED-POISON TOOTH (hub side): when the connection surfaces a relay-sent CLOSED, every
+    /// ceremony blocked in `recv` (the memoized signer's per-holder route AND a session-scoped
+    /// probe route) fails IMMEDIATELY with the typed [`CosignSubscriptionClosed`] error -- never
+    /// stalling out the wire timeout (here 30s, modeling the ~110s-class silent stall) -- the
+    /// LOCAL-ONLY poison round never rides in from the wire (a peer cannot inject it), and the hub
+    /// actor SURVIVES the CLOSED so a post-re-arm reply still routes (recovery).
+    ///
+    /// RED-on-revert: without the actor's poison-on-CLOSED, the blocked recvs sit out the full 30s
+    /// wire timeout (failing the <5s bound) and the actor loop breaks on the error (failing the
+    /// recovery assert).
+    #[test]
+    fn closed_poisons_inflight_recv_typed_and_hub_survives() {
+        let (tx, rx) = unbounded_channel::<Result<Event, CosignSubscriptionClosed>>();
+        let conn = ClosingConn { rx: tokio::sync::Mutex::new(rx) };
+        let coordinator = Keys::generate();
+        let holder = Keys::generate();
+        // A LONG wire timeout models the stall a deaf subscription would otherwise cost.
+        let hub = CoordinatorRelayHub::start(conn, coordinator.clone(), AGENT, Duration::from_secs(30))
+            .expect("start the hub over the scripted conn");
+        let address = format!("{}@", holder.public_key().to_hex());
+        let signing = hub.connect(&address).expect("signing transport");
+        let probing = hub.connect_probe(&address, 77).expect("probe transport");
+
+        // Two ceremonies block in `recv` when the CLOSED lands.
+        let t0 = std::time::Instant::now();
+        let sign_join = std::thread::spawn(move || {
+            let res = signing.recv();
+            (res, signing)
+        });
+        let probe_join = std::thread::spawn(move || probing.recv());
+        std::thread::sleep(Duration::from_millis(300)); // let both block in recv
+
+        // A WIRE frame claiming the LOCAL-ONLY poison round arrives FIRST: it must be DROPPED
+        // (never delivered as poison) -- a peer cannot fail our ceremonies by sending round 14.
+        let spoofed_poison = CoSignEvent {
+            session_id: 0,
+            from: GuardianId::try_from(2u16).unwrap(),
+            round: crate::remote_holder::ROUND_SUB_CLOSED,
+            payload: b"wire-injected".to_vec(),
+        };
+        let spoof_frame =
+            encode_cosign_frame(AGENT, &spoofed_poison, coordinator.public_key(), &holder)
+                .expect("encode the spoofed poison frame");
+        tx.send(Ok(spoof_frame)).expect("push the spoofed frame");
+
+        // THE CLOSED: the conn surfaces the typed error; the actor must poison the in-flight
+        // routes and keep looping.
+        tx.send(Err(CosignSubscriptionClosed {
+            relay_message: "error: relay warming up".to_string(),
+        }))
+        .expect("push the CLOSED");
+
+        let (sign_res, signing) = sign_join.join().expect("join signing recv");
+        let probe_res = probe_join.join().expect("join probe recv");
+        let elapsed = t0.elapsed();
+        for (label, res) in [("signing", &sign_res), ("probe", &probe_res)] {
+            let err = res.as_ref().expect_err(&format!(
+                "{label} recv must FAIL on the CLOSED (got a frame instead)"
+            ));
+            assert!(
+                err.downcast_ref::<CosignSubscriptionClosed>().is_some(),
+                "{label} recv must fail with the TYPED CosignSubscriptionClosed error, got: {err:#}"
+            );
+        }
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the poisoned recvs must fail IMMEDIATELY (got {elapsed:?}), never the 30s wire \
+             timeout / ~110s-class stall"
+        );
+
+        // RECOVERY: the hub actor SURVIVED the CLOSED; a legitimate reply arriving after the
+        // (re-armed) subscription still routes to the SAME signing transport.
+        let reply = CoSignEvent {
+            session_id: 9,
+            from: GuardianId::try_from(2u16).unwrap(),
+            round: kirby_custody::seam::ROUND_COMMITMENT,
+            payload: vec![1, 2, 3],
+        };
+        let frame = encode_cosign_frame(AGENT, &reply, coordinator.public_key(), &holder)
+            .expect("encode the recovery reply");
+        tx.send(Ok(frame)).expect("push the recovery reply");
+        let got = signing
+            .recv()
+            .expect("post-CLOSED reply must route: the hub survived the CLOSED and recovered");
+        assert_eq!(got.session_id, 9, "the recovery reply is the legitimate frame");
+        assert_eq!(got.payload, vec![1, 2, 3]);
+        println!(
+            "CLOSED-POISON PASS: in-flight signing + probe recvs failed typed in {elapsed:?} \
+             (<<30s wire timeout); wire-injected poison dropped; hub survived and a later reply routed"
+        );
+    }
+
+    /// A query policy that rejects every REQ while the shared flag is up (the relay answers
+    /// `CLOSED error: ...`, which makes nostr-relay-pool 0.44 REMOVE the subscription -- the
+    /// permanent-deafness trigger; see tests/spawn_sub_reconnect.rs for the forensics).
+    #[derive(Debug)]
+    struct RejectWhile(Arc<std::sync::atomic::AtomicBool>);
+
+    impl nostr_relay_builder::builder::QueryPolicy for RejectWhile {
+        fn admit_query<'a>(
+            &'a self,
+            _query: &'a Filter,
+            _addr: &'a std::net::SocketAddr,
+        ) -> BoxedFuture<'a, nostr_relay_builder::builder::PolicyResult> {
+            Box::pin(async move {
+                if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                    nostr_relay_builder::builder::PolicyResult::Reject("relay warming up".to_string())
+                } else {
+                    nostr_relay_builder::builder::PolicyResult::Accept
+                }
+            })
+        }
+    }
+
+    /// [`run_fixed_port_relay`] with a [`RejectWhile`] query policy attached (same bind-retry).
+    async fn run_fixed_port_relay_rejecting(
+        port: u16,
+        rejecting: Arc<std::sync::atomic::AtomicBool>,
+    ) -> LocalRelay {
+        let mut last_err = None;
+        for _ in 0..25 {
+            let relay = LocalRelay::new(
+                RelayBuilder::default().port(port).query_policy(RejectWhile(rejecting.clone())),
+            );
+            match relay.run().await {
+                Ok(()) => return relay,
+                Err(e) => {
+                    last_err = Some(e);
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        }
+        panic!("could not bind a rejecting fixed-port relay on {port}: {last_err:?}");
+    }
+
+    /// Poll the conn's pool until its relay reaches `want` (or panic after `timeout`).
+    async fn wait_conn_status(conn: &NostrRelayConn, url: &str, want: RelayStatus, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let status = conn
+                .client
+                .pool()
+                .relay(url)
+                .await
+                .expect("relay registered in the conn's pool")
+                .status();
+            if status == want {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "relay {url} never reached {want:?} (stuck at {status:?})"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// ★ CLOSED-BOUNCE TOOTH (wire side, the RED-on-revert proof target): a REAL relay bounce
+    /// that briefly REJECTS REQs (`CLOSED error: ...` -- the exact production deafness from
+    /// tests/spawn_sub_reconnect.rs) against the PRODUCTION [`NostrRelayConn`]:
+    ///   1. `next_event` surfaces the CLOSED as the TYPED [`CosignSubscriptionClosed`] error
+    ///      (loud + bounded) instead of going silently deaf, and
+    ///   2. once the relay accepts REQs again, the conn's OWN periodic re-arm (the
+    ///      `SubscriptionRearmer` it now drives; the pool itself never recovers a CLOSED-removed
+    ///      sub) restores delivery -- an ephemeral co-sign frame published after the bounce lands.
+    /// RED-on-revert: without the CLOSED detection, step 1 hangs (timeout); without the rearmer
+    /// wiring, step 2 never receives (permanently deaf).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn nostr_conn_closed_bounce_is_loud_typed_and_rearm_recovers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // A guaranteed-free port we can restart a relay on (same trick as the reconnect teeth).
+        let port = {
+            let boot = MockRelay::run().await.expect("boot a throwaway relay to learn a free port");
+            port_of(&boot.url().await.to_string())
+            // boot dropped here: port free again
+        };
+        let url = format!("ws://127.0.0.1:{port}");
+        let rejecting = Arc::new(AtomicBool::new(false));
+        let relay = run_fixed_port_relay_rejecting(port, rejecting.clone()).await;
+
+        let me = Keys::generate();
+        let sender = Keys::generate();
+        let conn = NostrRelayConn::new(me.public_key(), vec![url.clone()])
+            .expect("subscriber conn")
+            .with_rearm_interval(Duration::from_secs(1)); // test-scale cadence (prod: 60s)
+        conn.ensure_connected().await.expect("subscribe while the relay is healthy");
+        let pub_conn =
+            NostrRelayConn::new(sender.public_key(), vec![url.clone()]).expect("publisher conn");
+        pub_conn.ensure_connected().await.expect("publisher connects while healthy");
+
+        // Baseline: an ephemeral co-sign frame published while healthy is delivered.
+        let baseline = CoSignEvent {
+            session_id: 1,
+            from: GuardianId::try_from(2u16).unwrap(),
+            round: kirby_custody::seam::ROUND_COMMITMENT,
+            payload: vec![0xAA],
+        };
+        let bframe =
+            encode_cosign_frame(AGENT, &baseline, me.public_key(), &sender).expect("encode baseline");
+        let mut got = None;
+        for _ in 0..20 {
+            pub_conn.publish(bframe.clone()).await.expect("publish baseline");
+            if let Ok(ev) = tokio::time::timeout(Duration::from_secs(2), conn.next_event()).await {
+                got = Some(ev.expect("baseline next_event ok"));
+                break;
+            }
+        }
+        assert!(got.is_some(), "baseline frame must arrive while the relay is healthy");
+
+        // BOUNCE the relay into a briefly-REQ-rejecting restart (the production deafness): the
+        // pool reconnects, re-issues the REQ, the relay answers CLOSED, the pool REMOVES the sub.
+        relay.shutdown();
+        drop(relay);
+        wait_conn_status(&conn, &url, RelayStatus::Disconnected, Duration::from_secs(15)).await;
+        rejecting.store(true, Ordering::SeqCst);
+        let relay2 = run_fixed_port_relay_rejecting(port, rejecting.clone()).await;
+
+        // (1) LOUD + TYPED: next_event must surface the CLOSED as CosignSubscriptionClosed --
+        // bounded (well under any wire/socket floor), never a silent deaf hang.
+        let res = tokio::time::timeout(Duration::from_secs(30), conn.next_event())
+            .await
+            .expect("next_event must surface the relay's CLOSED loudly -- a silent hang is the deaf-node bug");
+        let err = res.expect_err("a relay-sent CLOSED on the co-sign REQ is an error, not a frame");
+        assert!(
+            err.downcast_ref::<CosignSubscriptionClosed>().is_some(),
+            "the CLOSED must surface as the TYPED CosignSubscriptionClosed, got: {err:#}"
+        );
+
+        // (2) RECOVERY on re-arm: the relay finishes warming up (REQs accepted again). The pool
+        // will NEVER re-arm the removed sub on its own; the conn's periodic rearmer must. A frame
+        // published after the bounce must land (retry loop: the frame is ephemeral, so it queues
+        // nothing until the re-armed REQ is live at the relay).
+        rejecting.store(false, Ordering::SeqCst);
+        let after = CoSignEvent {
+            session_id: 2,
+            from: GuardianId::try_from(2u16).unwrap(),
+            round: kirby_custody::seam::ROUND_COMMITMENT,
+            payload: vec![0xBB],
+        };
+        let aframe =
+            encode_cosign_frame(AGENT, &after, me.public_key(), &sender).expect("encode post-bounce");
+        let mut recovered = None;
+        for _ in 0..30 {
+            let _ = pub_conn.publish(aframe.clone()).await; // publisher may itself still be settling
+            match tokio::time::timeout(Duration::from_secs(1), conn.next_event()).await {
+                Ok(Ok(ev)) => {
+                    recovered = Some(ev);
+                    break;
+                }
+                // Interleaved CLOSED errors (from re-arms racing the warm-up) are expected; keep going.
+                Ok(Err(_)) | Err(_) => {}
+            }
+        }
+        let recovered = recovered.expect(
+            "DEAF CO-SIGN: the frame published after the REQ-rejecting bounce never arrived -- \
+             the subscription was removed on CLOSED and the conn never re-armed it",
+        );
+        assert_eq!(
+            decode_cosign_frame(&recovered).expect("decode recovered").1.payload,
+            after.payload,
+            "the post-bounce frame is the one delivered on the re-armed subscription"
+        );
+        drop(relay2);
+        println!(
+            "CLOSED-BOUNCE PASS: relay CLOSED surfaced as the typed loud error; the periodic \
+             re-arm restored delivery after the relay warmed up"
+        );
     }
 }
