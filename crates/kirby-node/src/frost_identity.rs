@@ -108,14 +108,9 @@ impl FrostIdentity {
         let bytes = std::fs::read(keystore_path).with_context(|| {
             format!("read FROST identity keystore {}", keystore_path.display())
         })?;
-        let persisted: PersistedFrostPubkeys = serde_json::from_slice(&bytes)
-            .with_context(|| {
-                format!("parse FROST identity keystore {}", keystore_path.display())
-            })?;
-        let pubkeys_bytes = hex::decode(&persisted.pubkeys)
-            .context("hex-decode the FROST PublicKeyPackage")?;
-        let pubkeys = PublicKeyPackage::deserialize(&pubkeys_bytes)
-            .map_err(|e| anyhow::anyhow!("deserialize FROST PublicKeyPackage: {e}"))?;
+        let pubkeys = parse_pubkeys_bytes(&bytes).with_context(|| {
+            format!("parse FROST identity keystore {}", keystore_path.display())
+        })?;
         let id = Self::from_pubkeys(pubkeys, keystore_path)?;
         tracing::info!(
             npub = %id.npub,
@@ -183,6 +178,20 @@ impl FrostIdentity {
     pub fn keystore_path(&self) -> &Path {
         &self.keystore_path
     }
+}
+
+/// Parse the ON-DISK form of the group anchor (`group_pubkeys.json`, the [`save_pubkeys`]
+/// output: JSON holding the hex of the serialized `PublicKeyPackage`) from raw BYTES. The
+/// single parse path shared by [`FrostIdentity::load`] (file) and the placement-distribution
+/// receiver (wire), so a shipped anchor is validated EXACTLY like a local one before it ever
+/// lands on disk. Bytes-in (no path) so callers bound/verify the source themselves.
+pub fn parse_pubkeys_bytes(bytes: &[u8]) -> anyhow::Result<PublicKeyPackage> {
+    let persisted: PersistedFrostPubkeys =
+        serde_json::from_slice(bytes).context("parse FROST group-pubkeys JSON")?;
+    let pubkeys_bytes =
+        hex::decode(&persisted.pubkeys).context("hex-decode the FROST PublicKeyPackage")?;
+    PublicKeyPackage::deserialize(&pubkeys_bytes)
+        .map_err(|e| anyhow::anyhow!("deserialize FROST PublicKeyPackage: {e}"))
 }
 
 /// Persist the PUBLIC half of a FROST group identity (the `PublicKeyPackage`) to

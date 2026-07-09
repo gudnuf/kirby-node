@@ -1057,6 +1057,16 @@ enum ShareFrame {
     HasQuery { agent_id: String, idx: u16 },
     /// holder -> dealer: the loadability attestation (true iff the holder unsealed + parsed it).
     HasReply { agent_id: String, idx: u16, present: bool },
+    /// dealer -> holder: install the agent's SURVIVOR-READINESS material -- the PUBLIC identity
+    /// anchor (`group_pubkeys.json` bytes, JSON text in `anchor`) + the placement manifest -- so
+    /// this holder can run `admit_takeover`'s quorum probe as a survivor. NOT secret (verifying
+    /// material + roster), so plaintext content; PROVENANCE is the signed event's sender: the
+    /// holder installs ONLY from the agent's provision-time dealer (its persisted authorized
+    /// coordinator), so a rogue cannot poison the placement (see [`install_shipped_placement`]).
+    /// Rides the existing [`kirby_proto::KIND_KIRBY_SHARE`] surface (no new kind).
+    PlacementShip { agent_id: String, anchor: String, placement: crate::keyset_provisioning::PlacementManifest },
+    /// holder -> dealer: placement-install ACK (`ok` once anchor + placement are durably 0600).
+    PlacementAck { agent_id: String, ok: bool, detail: Option<String> },
 }
 
 impl ShareFrame {
@@ -1066,7 +1076,9 @@ impl ShareFrame {
             ShareFrame::Ship { agent_id, .. }
             | ShareFrame::ShipAck { agent_id, .. }
             | ShareFrame::HasQuery { agent_id, .. }
-            | ShareFrame::HasReply { agent_id, .. } => agent_id,
+            | ShareFrame::HasReply { agent_id, .. }
+            | ShareFrame::PlacementShip { agent_id, .. }
+            | ShareFrame::PlacementAck { agent_id, .. } => agent_id,
         }
     }
 }
@@ -1261,6 +1273,41 @@ impl ShareSinkClient {
         }
     }
 
+    /// Ship the SURVIVOR-READINESS material (public anchor bytes + placement manifest) and await
+    /// the holder's durable-install ACK. `anchor` is the `group_pubkeys.json` file bytes (JSON
+    /// text); NOT secret, so it crosses plaintext inside the SIGNED frame (sender-auth is the
+    /// provenance the holder enforces).
+    fn ship_placement(
+        &self,
+        anchor: &[u8],
+        placement: &crate::keyset_provisioning::PlacementManifest,
+    ) -> anyhow::Result<()> {
+        let anchor = std::str::from_utf8(anchor)
+            .context("the identity anchor bytes are not UTF-8 JSON")?
+            .to_string();
+        let frame = ShareFrame::PlacementShip {
+            agent_id: self.agent_id.clone(),
+            anchor,
+            placement: placement.clone(),
+        };
+        let ok = self.round_trip(&frame, |reply| match reply {
+            ShareFrame::PlacementAck { ok, detail, .. } => Some(if *ok {
+                Ok(true)
+            } else {
+                Err(anyhow::anyhow!(
+                    "holder refused the placement install: {}",
+                    detail.clone().unwrap_or_default()
+                ))
+            }),
+            _ => None,
+        })?;
+        if ok {
+            Ok(())
+        } else {
+            anyhow::bail!("holder did not ACK the placement install")
+        }
+    }
+
     /// Query whether the holder holds a loadable share `idx`.
     fn query(&self, idx: u16) -> anyhow::Result<bool> {
         let frame = ShareFrame::HasQuery {
@@ -1363,6 +1410,19 @@ impl RemoteShareSink {
     /// probe).
     pub fn preflight_attest(&self, idx: u16) -> anyhow::Result<bool> {
         self.client.query(idx)
+    }
+
+    /// PLACEMENT DISTRIBUTION (dealer -> this holder): ship the agent's PUBLIC identity anchor
+    /// bytes + placement manifest and await the durable-install ACK, so this holder can later run
+    /// `admit_takeover`'s quorum probe as a SURVIVOR. Idempotent for identical material; the
+    /// holder refuses a differing re-ship (established placement is never rewritten) and refuses
+    /// any sender that is not the agent's provision-time dealer (placement-poisoning guard).
+    pub fn ship_placement(
+        &self,
+        anchor: &[u8],
+        placement: &crate::keyset_provisioning::PlacementManifest,
+    ) -> anyhow::Result<()> {
+        self.client.ship_placement(anchor, placement)
     }
 }
 
@@ -1482,7 +1542,32 @@ pub fn provision_distributed_over_relay<C: RelayConn>(
     }
 
     let dyn_sinks: Vec<&dyn ShareSink> = sinks.iter().map(|s| s as &dyn ShareSink).collect();
-    crate::keyset_provisioning::provision_keyset_distributed(keystore_dir, placement, &dyn_sinks)
+    let identity = crate::keyset_provisioning::provision_keyset_distributed(
+        keystore_dir,
+        placement,
+        &dyn_sinks,
+    )?;
+
+    // PLACEMENT DISTRIBUTION: every holder is a potential SURVIVOR, and `admit_takeover`'s quorum
+    // probe needs the placement roster + the PUBLIC identity anchor ON the survivor. Ship both to
+    // every holder now (over the same authenticated KIND_KIRBY_SHARE surface the shares rode),
+    // AFTER the anchor exists. Idempotent: a re-run (the reload branch) re-ships the identical
+    // material, healing a holder that missed it; the holder refuses any DIFFERING re-ship. An
+    // unreachable holder here Errs the provision -- the identity is already durably established
+    // (anchor written), so the retry reloads the same Q and completes the distribution.
+    let anchor_bytes = crate::keyset_provisioning::read_anchor_bytes(keystore_dir)
+        .context("read the identity anchor for placement distribution")?;
+    for (h, sink) in placement.holders.iter().zip(&sinks) {
+        sink.ship_placement(&anchor_bytes, placement).with_context(|| {
+            format!(
+                "distribute the placement manifest + anchor to holder {:?} (identifier {}) at \
+                 {:?} -- the holder is not survivor-ready until this lands (re-run to heal)",
+                h.label, h.identifier, h.address
+            )
+        })?;
+    }
+
+    Ok(identity)
 }
 
 /// Build the DEALER-side [`NostrRelayConn`] for one holder of a placement roster: subscribed
@@ -1579,8 +1664,184 @@ async fn handle_share_frame<C: RelayConn>(
             let frame = encode_share_frame(&reply, dealer, holder_keys)?;
             conn.publish(frame).await.context("publish has-share reply")
         }
+        ShareFrame::PlacementShip { agent_id, anchor, placement } => {
+            let res = install_shipped_placement(
+                holder_keys,
+                keystore_base,
+                authorize,
+                &dealer,
+                &agent_id,
+                anchor.as_bytes(),
+                &placement,
+            );
+            let ack = match res {
+                Ok(()) => ShareFrame::PlacementAck { agent_id, ok: true, detail: None },
+                Err(e) => ShareFrame::PlacementAck {
+                    agent_id,
+                    ok: false,
+                    // `{:#}` carries the context chain so the dealer's error names the real cause.
+                    detail: Some(format!("{e:#}")),
+                },
+            };
+            let frame = encode_share_frame(&ack, dealer, holder_keys)?;
+            conn.publish(frame).await.context("publish placement-install ACK")
+        }
         // A holder server should not receive ACK/reply frames; ignore them.
-        ShareFrame::ShipAck { .. } | ShareFrame::HasReply { .. } => Ok(()),
+        ShareFrame::ShipAck { .. }
+        | ShareFrame::HasReply { .. }
+        | ShareFrame::PlacementAck { .. } => Ok(()),
+    }
+}
+
+/// Install SHIPPED placement material on the holder side, FAIL-CLOSED at every step. This is the
+/// PLACEMENT-PROVENANCE gate: a fake placement.json would redirect future ceremonies/probes to
+/// attacker holders, so before anything lands on disk the holder requires ALL of:
+///   1. the dealer allowlist (`authorize`) accepts the sender;
+///   2. PROVENANCE: the sender IS the agent's provision-time dealer -- the AUTHORIZED COORDINATOR
+///      this holder persisted when its share was shipped (`persist_authorized_coordinator`). No
+///      coordinator on file means no share was ever shipped here, so there is nothing this node
+///      could survive for -- refused (and a rogue cannot pre-seed placement before provisioning);
+///   3. the manifest is shape-valid and the anchor parses as a real `PublicKeyPackage`;
+///   4. SELF-IN-ROSTER: this holder's transport pubkey appears EXACTLY ONCE in the roster
+///      addresses, at the identifier of the share it actually holds (the resolver's verdict) --
+///      otherwise the placement describes a quorum this node is not the claimed member of;
+///   5. an established anchor/placement is never rewritten with different content (idempotent
+///      re-ships heal partial installs; rewrites are the poisoning move and are refused).
+#[allow(clippy::too_many_arguments)]
+fn install_shipped_placement(
+    holder_keys: &Keys,
+    keystore_base: &Path,
+    authorize: &DealerAuthorizer,
+    dealer: &PublicKey,
+    agent_id: &str,
+    anchor: &[u8],
+    placement: &crate::keyset_provisioning::PlacementManifest,
+) -> anyhow::Result<()> {
+    if !authorize(agent_id, dealer) {
+        anyhow::bail!(
+            "placement ship from un-authorized dealer {} for agent {agent_id}",
+            dealer.to_hex()
+        );
+    }
+    // (2) PROVENANCE: only the provision-time dealer may publish placement for this agent.
+    let coordinator = load_authorized_coordinator(keystore_base, agent_id).context(
+        "no authorized coordinator on file for this agent (no share was ever shipped here); \
+         refusing to install placement material (placement-poisoning guard)",
+    )?;
+    if &coordinator != dealer {
+        anyhow::bail!(
+            "placement ship signed by {} but the agent's provision-time dealer (authorized \
+             coordinator) is {} -- refusing a placement not published by the provisioning dealer \
+             (placement-poisoning guard)",
+            dealer.to_hex(),
+            coordinator.to_hex()
+        );
+    }
+    // (3) Shape-valid manifest (also re-checked inside the installer, with the anchor parse).
+    placement.validate_shape().context("shipped placement manifest is malformed")?;
+    // (4) SELF-IN-ROSTER at the share this node HOLDS.
+    let me = holder_keys.public_key();
+    let mine: Vec<u16> = placement
+        .holders
+        .iter()
+        .filter(|h| {
+            parse_holder_address(&h.address).map(|(pk, _)| pk == me).unwrap_or(false)
+        })
+        .map(|h| h.identifier)
+        .collect();
+    let [expected] = mine.as_slice() else {
+        anyhow::bail!(
+            "this holder's transport pubkey {} appears {} time(s) in the shipped placement roster \
+             (expected exactly once) -- refusing a roster this node is not a (single-share) holder \
+             of",
+            me.to_hex(),
+            mine.len()
+        );
+    };
+    let self_holder = resolve_self_holder(keystore_base, agent_id)
+        .context("this holder cannot resolve its own share for the agent")?;
+    if self_holder.identifier != *expected {
+        anyhow::bail!(
+            "this holder holds share {} but the shipped placement lists its transport key as \
+             identifier {} -- stale/mismatched placement, refusing",
+            self_holder.identifier,
+            expected
+        );
+    }
+    // (5) The fail-closed installer (anchor parse, no-clobber, anchor-then-placement, 0600).
+    crate::keyset_provisioning::install_survivor_placement(
+        &holder_share_dir(keystore_base, agent_id),
+        anchor,
+        placement,
+    )?;
+    tracing::info!(
+        agent_id,
+        dealer = %dealer.to_hex(),
+        identifier = self_holder.identifier,
+        "holder installed distributed placement material (survivor-ready: anchor + placement 0600)"
+    );
+    Ok(())
+}
+
+/// THE SELF-HOLDER RESOLVER: which share does THIS node hold for `agent_id`, and is it loadable
+/// right now? Reads the holder keystore layout (`<base>/agent-<agent_id>/share_<idx>.sealed`, the
+/// layout [`run_share_sink_server`] seals into) and returns the [`crate::quorum_probe::SelfHolder`]
+/// the takeover gate ([`crate::quorum_probe::takeover_readiness`]) consumes.
+///
+/// FAIL-CLOSED:
+///   * NO sealed share  -> `Err` (a node holding nothing must never present a SelfHolder; the
+///     caller's distributed branch then fails closed, never adopts);
+///   * MORE THAN ONE    -> `Err` (>= MIN_SIGNERS shares behind one holder collapses the 2-of-3
+///     threshold -- the exact hole distribution exists to close -- so a multi-share layout is a
+///     corrupt/hostile store, refused loudly rather than silently picking one);
+///   * exactly one      -> its identifier (from the sealed layout) + whether it currently unseals
+///     AND parses as a `KeyPackage` (`share_loadable`; an unloadable share still names WHICH
+///     share this node was dealt, so the identifier is reported and the loadability is false).
+///
+/// The IDENTIFIER'S TRUST CHAIN: the sealed filename index was written by [`seal_shipped_share`]
+/// from a dealer this holder authorized, and the takeover gate independently requires it to be a
+/// member of the local placement roster (off-roster -> `StalePlacement`, fail closed).
+pub fn resolve_self_holder(
+    keystore_base: &Path,
+    agent_id: &str,
+) -> anyhow::Result<crate::quorum_probe::SelfHolder> {
+    let dir = holder_share_dir(keystore_base, agent_id);
+    let entries = std::fs::read_dir(&dir).with_context(|| {
+        format!(
+            "no holder share store for agent {agent_id} at {} (this node holds no share)",
+            dir.display()
+        )
+    })?;
+    let mut found: Vec<u16> = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("read holder store dir {}", dir.display()))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if let Some(idx) = name
+            .strip_prefix("share_")
+            .and_then(|s| s.strip_suffix(".sealed"))
+            .and_then(|s| s.parse::<u16>().ok())
+        {
+            found.push(idx);
+        }
+    }
+    match found.as_slice() {
+        [] => anyhow::bail!(
+            "holder store {} holds NO sealed share for agent {agent_id} -- this node cannot be a \
+             survivor for it (fail closed)",
+            dir.display()
+        ),
+        [idx] => Ok(crate::quorum_probe::SelfHolder {
+            identifier: *idx,
+            share_loadable: share_is_loadable(keystore_base, agent_id, *idx),
+        }),
+        many => anyhow::bail!(
+            "holder store {} holds {} sealed shares ({many:?}) for agent {agent_id}; a holder must \
+             hold at most ONE share (>= MIN_SIGNERS behind one endpoint collapses the threshold) -- \
+             refusing to resolve (fail closed)",
+            dir.display(),
+            many.len()
+        ),
     }
 }
 
@@ -1637,6 +1898,148 @@ fn share_is_loadable(keystore_base: &Path, agent_id: &str, idx: u16) -> bool {
         Ok(bytes) => serde_json::from_slice::<KeyPackage>(&bytes).is_ok(),
         Err(_) => false,
     }
+}
+
+/// THE PRODUCTION HOLDER-NODE LOOP (`kirby-node holder`): serve BOTH holder surfaces on ONE
+/// relay connection (the persistent `#p = me` subscription already spans both transport kinds):
+///
+///   * [`kirby_proto::KIND_KIRBY_SHARE`] -- the full share-sink surface ([`handle_share_frame`]):
+///     receive + seal shipped shares, answer possession attestations, and install distributed
+///     placement material (survivor readiness).
+///   * [`kirby_proto::KIND_KIRBY_COSIGN`] -- ONLY the takeover-admission liveness probe
+///     ([`crate::remote_holder::ROUND_PROBE`], answered from this node's OWN sealed share via
+///     [`resolve_self_holder`] + [`load_remote_holder_server`]). Every OTHER co-sign round is
+///     DROPPED here: live ceremony serving is [`run_holder_server`]'s (the co-sign hub-threading
+///     lane wires it); this entry point's scope is "be provisionable + be probed as a live
+///     holder", nothing more.
+///
+/// PROBE AUTHORIZATION (fail closed): a probe is answered ONLY for a sender that is (a) the
+/// agent's persisted authorized coordinator, or (b) a member of this agent's LOCALLY-INSTALLED
+/// placement roster (a fellow potential-survivor running `admit_takeover`'s quorum probe; the
+/// roster itself was installed only from the provision-time dealer, so membership is rooted in
+/// the same provenance). No local placement + not the coordinator => no ack. A probe is
+/// non-mutating (a liveness echo -- no nonce is burned), so no replay guard is needed here.
+///
+/// `authorize` gates the SHARE surface exactly as in [`run_share_sink_server`]. Runs until
+/// `shutdown` fires or the connection closes.
+pub async fn run_holder_node<C: RelayConn>(
+    holder_keys: &Keys,
+    keystore_base: &Path,
+    conn: C,
+    authorize: DealerAuthorizer,
+    mut shutdown: tokio::sync::oneshot::Receiver<()>,
+) -> anyhow::Result<()> {
+    tracing::info!(
+        holder_npub = %holder_keys.public_key().to_bech32().unwrap_or_default(),
+        keystore = %keystore_base.display(),
+        "holder node starting (share sink + placement install + takeover-probe endpoint)"
+    );
+    // Per-agent probe servers, loaded lazily from the sealed store on the first probe (the share
+    // may arrive over this same loop AFTER boot). An Arc so a reload never copies key material.
+    let mut servers: HashMap<String, Arc<RemoteHolderServer>> = HashMap::new();
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                tracing::info!("holder node shutting down");
+                break;
+            }
+            res = conn.next_event() => match res {
+                Ok(event) => {
+                    if let Err(e) = handle_holder_node_event(
+                        holder_keys,
+                        keystore_base,
+                        &conn,
+                        &authorize,
+                        &mut servers,
+                        &event,
+                    )
+                    .await
+                    {
+                        tracing::warn!(error = %format!("{e:#}"), "holder node: dropped a frame");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "holder node: connection closed, stopping");
+                    break;
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
+/// Dispatch ONE inbound event for [`run_holder_node`]: share-surface frames to
+/// [`handle_share_frame`]; co-sign frames answered IFF they are authorized takeover-admission
+/// probes. Any failure is a DROP (logged by the caller, never a panic).
+async fn handle_holder_node_event<C: RelayConn>(
+    holder_keys: &Keys,
+    keystore_base: &Path,
+    conn: &C,
+    authorize: &DealerAuthorizer,
+    servers: &mut HashMap<String, Arc<RemoteHolderServer>>,
+    event: &Event,
+) -> anyhow::Result<()> {
+    if event.kind == Kind::from(kirby_proto::KIND_KIRBY_SHARE) {
+        return handle_share_frame(holder_keys, keystore_base, conn, authorize, event).await;
+    }
+    if event.kind == Kind::from(kirby_proto::KIND_KIRBY_COSIGN) {
+        let (agent_id, cosign, sender) = decode_cosign_frame(event)?;
+        if cosign.round != crate::remote_holder::ROUND_PROBE {
+            anyhow::bail!(
+                "holder node serves only takeover-admission probes on the co-sign surface \
+                 (got round {} for agent {agent_id}); live ceremony serving is run_holder_server's",
+                cosign.round
+            );
+        }
+        if !probe_sender_authorized(keystore_base, &agent_id, &sender) {
+            anyhow::bail!(
+                "probe from {} refused: neither the authorized coordinator nor a member of \
+                 agent {agent_id}'s locally-installed placement roster (fail closed)",
+                sender.to_hex()
+            );
+        }
+        let server = match servers.get(&agent_id) {
+            Some(s) => Arc::clone(s),
+            None => {
+                // Resolve WHICH share this node holds and unseal it into a probe-able server.
+                // No/unresolvable share => Err => the frame is dropped (an un-provisioned node
+                // cannot be probed live -- exactly the fail-closed verdict the prober counts).
+                let self_holder = resolve_self_holder(keystore_base, &agent_id)?;
+                let server = Arc::new(load_remote_holder_server(
+                    keystore_base,
+                    &agent_id,
+                    self_holder.identifier,
+                )?);
+                servers.insert(agent_id.clone(), Arc::clone(&server));
+                server
+            }
+        };
+        let reply = server.handle(cosign);
+        let frame = encode_cosign_frame(&agent_id, &reply, sender, holder_keys)?;
+        return conn.publish(frame).await.context("publish the probe ack");
+    }
+    anyhow::bail!("holder node: unexpected kind {} -- dropped", event.kind.as_u16())
+}
+
+/// May `sender` probe this holder for `agent_id`'s liveness? TRUE iff it is the agent's
+/// persisted AUTHORIZED COORDINATOR, or a transport pubkey named in this agent's
+/// LOCALLY-INSTALLED placement roster (a fellow potential-survivor; the roster's own provenance
+/// is the provision-time dealer, enforced at install). Fails closed on any missing/unreadable
+/// local state.
+fn probe_sender_authorized(keystore_base: &Path, agent_id: &str, sender: &PublicKey) -> bool {
+    if let Ok(coordinator) = load_authorized_coordinator(keystore_base, agent_id) {
+        if &coordinator == sender {
+            return true;
+        }
+    }
+    let Ok(placement) =
+        crate::keyset_provisioning::load_placement(&holder_share_dir(keystore_base, agent_id))
+    else {
+        return false; // no locally-installed placement -> coordinator-only (fail closed)
+    };
+    placement.holders.iter().any(|h| {
+        parse_holder_address(&h.address).map(|(pk, _)| &pk == sender).unwrap_or(false)
+    })
 }
 
 /// Build a holder's [`RemoteHolderServer`] from its SEALED share at rest (the holder-boot loader,
@@ -4127,5 +4530,492 @@ mod tests {
         drop(forwarder);
         drop(relay);
         println!("RELAYCONN-HALFOPEN PASS: a blackholed (sockets-held-open) half-open socket was surfaced by the 55s keepalive ping; the pool reconnected + auto-resubscribed and a post-blackhole frame landed");
+    }
+
+    // ============================================================================================
+    // HOLDER SELF-SHARE RESOLVER + PLACEMENT DISTRIBUTION (survivor readiness)
+    // ============================================================================================
+
+    /// Spawn a full HOLDER NODE ([`run_holder_node`]: share sink + placement install + probe
+    /// answering) on its own thread with its own runtime, like [`spawn_share_sink_server`] but for
+    /// the production holder entry point.
+    fn spawn_holder_node(
+        relay: &InMemoryRelay,
+        holder: &Keys,
+        base: &Path,
+        authorize: DealerAuthorizer,
+    ) -> (tokio::sync::oneshot::Sender<()>, std::thread::JoinHandle<()>) {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let conn = relay.endpoint(holder.public_key());
+        let holder_keys = holder.clone();
+        let base = base.to_path_buf();
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("holder-node rt");
+            rt.block_on(async {
+                let _ = run_holder_node(&holder_keys, &base, conn, authorize, shutdown_rx).await;
+            });
+        });
+        (shutdown_tx, handle)
+    }
+
+    /// THE SELF-HOLDER RESOLVER: a holder node resolves WHICH share it holds (identifier +
+    /// loadability) from its own keystore layout alone. Zero shares -> Err (a node with nothing
+    /// to contribute must never claim a SelfHolder); one share -> the identifier from the sealed
+    /// layout + loadable; TWO shares -> Err (a holder at >= MIN_SIGNERS shares collapses the
+    /// threshold -- fail closed, never pick one silently).
+    #[test]
+    fn resolve_self_holder_finds_its_one_sealed_share() {
+        let ks = keyset();
+        let kps = three_kps(&ks);
+        let base = temp_keystore_base("self-resolve");
+        const AG: &str = "agent-self-resolve";
+
+        // No dir / no share at all -> Err (loud).
+        assert!(
+            resolve_self_holder(&base, AG).is_err(),
+            "a node with no holder store for the agent must not resolve a SelfHolder"
+        );
+
+        // Seal exactly ONE share (identifier 2) the way the share-sink server does.
+        let idx = crate::quorum_signer::identifier_to_u16(kps[1].identifier());
+        let kp_json = serde_json::to_vec(&kps[1]).expect("serialize KeyPackage");
+        let dir = holder_share_dir(&base, AG);
+        let sink = LocalSealedSink::open(&dir, AG.to_string()).expect("open sealed store");
+        sink.put_share(idx, &kp_json).expect("seal the one share");
+
+        let sh = resolve_self_holder(&base, AG).expect("one sealed share resolves");
+        assert_eq!(sh.identifier, idx, "the resolver must report the sealed share's identifier");
+        assert!(sh.share_loadable, "a sealed share that unseals + parses must be loadable");
+
+        // A SECOND share in the same store is a threshold collapse -> Err, never a silent pick.
+        let idx3 = crate::quorum_signer::identifier_to_u16(kps[2].identifier());
+        let kp3_json = serde_json::to_vec(&kps[2]).expect("serialize KeyPackage 3");
+        sink.put_share(idx3, &kp3_json).expect("seal a second share");
+        assert!(
+            resolve_self_holder(&base, AG).is_err(),
+            "two sealed shares on one holder must fail the resolver (threshold collapse guard)"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+        println!("SELF-RESOLVER PASS: 0 shares Err / 1 share -> (identifier, loadable) / 2 shares Err");
+    }
+
+    /// THE PROMPT-C KEYSTONE: distributed provisioning DISTRIBUTES the placement manifest + the
+    /// PUBLIC identity anchor to every holder (each a potential SURVIVOR), and a survivor holding
+    /// ONLY its own share + that distributed material (a) resolves its SelfHolder, (b) is probed
+    /// as a live holder by roster peers, and (c) passes `takeover_readiness` -> `CanSign` over the
+    /// REAL probe path -- while the flag-OFF path on the same dir stays byte-identical
+    /// (`LocalNotLoadable`, the unchanged co-located verdict). A NON-roster stranger's probe is
+    /// refused (fail closed).
+    #[test]
+    fn placement_distribution_makes_a_survivor_probe_ready() {
+        use crate::keyset_provisioning::{
+            is_distributed_keystore, load_placement, placement_from_roster, HolderRosterEntry,
+        };
+        use crate::quorum_probe::{
+            takeover_readiness, HolderQuorumProbe, ProbeDeadlines, ProbeOutcome, QuorumReadiness,
+            RelayHolderProbe,
+        };
+
+        const AG: &str = "agent-survivor-ready";
+        let relay = InMemoryRelay::new();
+        let dealer = Keys::generate();
+        let dealer_pk = dealer.public_key();
+        let holders: Vec<Keys> = (0..3).map(|_| Keys::generate()).collect();
+        let bases: Vec<PathBuf> =
+            (1..=3).map(|i| temp_keystore_base(&format!("survivor-{i}"))).collect();
+
+        // Full HOLDER NODES (the production entry point), each accepting ONLY this dealer.
+        let authorize: DealerAuthorizer =
+            Arc::new(move |_agent: &str, d: &PublicKey| d == &dealer_pk);
+        let mut nodes = Vec::new();
+        for (h, base) in holders.iter().zip(bases.iter()) {
+            nodes.push(spawn_holder_node(&relay, h, base, Arc::clone(&authorize)));
+        }
+
+        let keystore = temp_keystore_base("survivor-anchor");
+        let roster: Vec<HolderRosterEntry> = holders
+            .iter()
+            .enumerate()
+            .map(|(i, h)| HolderRosterEntry {
+                label: format!("holder-{}", i + 1),
+                address: format!("{}@inmem", h.public_key().to_hex()),
+            })
+            .collect();
+        let placement = placement_from_roster(&roster).expect("canonical placement");
+
+        provision_distributed_over_relay(
+            &keystore,
+            AG,
+            &dealer,
+            &placement,
+            DEFAULT_WIRE_TIMEOUT,
+            |_h| Ok(relay.endpoint(dealer.public_key())),
+        )
+        .expect("distributed provisioning (now including placement distribution) succeeds");
+
+        // (a) EVERY holder ends with the anchor + placement installed 0600, matching the dealer's.
+        let dealer_anchor =
+            std::fs::read(keystore.join("group_pubkeys.json")).expect("dealer anchor bytes");
+        for base in &bases {
+            let agent_dir = holder_share_dir(base, AG);
+            assert!(
+                is_distributed_keystore(&agent_dir),
+                "the holder's agent dir must hold the distributed placement.json"
+            );
+            assert_eq!(
+                load_placement(&agent_dir).expect("holder placement loads + validates"),
+                placement,
+                "the distributed placement must equal the dealer's"
+            );
+            let holder_anchor =
+                std::fs::read(agent_dir.join("group_pubkeys.json")).expect("holder anchor bytes");
+            assert_eq!(holder_anchor, dealer_anchor, "the distributed anchor must be byte-identical");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                for f in ["group_pubkeys.json", "placement.json"] {
+                    let mode = std::fs::metadata(agent_dir.join(f))
+                        .expect("metadata")
+                        .permissions()
+                        .mode();
+                    assert_eq!(mode & 0o777, 0o600, "{f} must be 0600 on the holder");
+                }
+            }
+        }
+
+        // (b) The SURVIVOR (holder 2) resolves its own share from its keystore layout.
+        let survivor_keys = &holders[1];
+        let survivor_dir = holder_share_dir(&bases[1], AG);
+        let self_holder = resolve_self_holder(&bases[1], AG).expect("survivor resolves its share");
+        assert_eq!(self_holder.identifier, 2, "holder 2 holds identifier 2's share");
+        assert!(self_holder.share_loadable);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("probe rt");
+
+        // (c) FLAG OFF => byte-identical co-located verdict on the same dir (no probe, no wire).
+        let flag_off = rt.block_on(takeover_readiness(
+            AG,
+            &survivor_dir,
+            false,
+            None,
+            None,
+            ProbeDeadlines::seconds_scale(),
+        ));
+        assert_eq!(
+            flag_off,
+            QuorumReadiness::LocalNotLoadable,
+            "flag OFF must stay the unchanged co-located verdict (no distributed engagement)"
+        );
+
+        // (d) FLAG ON: the survivor probes its roster peers through a hub under ITS OWN transport
+        //     key (a roster member, NOT the provisioning dealer) and proves the quorum.
+        let hub = CoordinatorRelayHub::start(
+            relay.endpoint(survivor_keys.public_key()),
+            survivor_keys.clone(),
+            AG,
+            DEFAULT_WIRE_TIMEOUT,
+        )
+        .expect("survivor hub");
+        let readiness = rt.block_on(takeover_readiness(
+            AG,
+            &survivor_dir,
+            true,
+            Some(self_holder),
+            Some(&hub),
+            ProbeDeadlines::seconds_scale(),
+        ));
+        assert_eq!(
+            readiness,
+            QuorumReadiness::CanSign,
+            "a survivor with only its own share + the distributed placement must probe to CanSign"
+        );
+
+        // (e) A NON-roster STRANGER's probe is refused (fail closed): not the coordinator, not a
+        //     roster member -> the holder never acks, the probe times out Unreachable.
+        let stranger = Keys::generate();
+        let stranger_hub = CoordinatorRelayHub::start(
+            relay.endpoint(stranger.public_key()),
+            stranger.clone(),
+            AG,
+            Duration::from_secs(2),
+        )
+        .expect("stranger hub");
+        let probe = RelayHolderProbe::new(&stranger_hub);
+        let outcome = rt.block_on(probe.probe(
+            &format!("{}@inmem", holders[0].public_key().to_hex()),
+            1,
+            AG,
+            Duration::from_secs(2),
+        ));
+        assert_eq!(
+            outcome,
+            ProbeOutcome::Unreachable,
+            "a probe from a transport key outside the roster (and not the coordinator) must be refused"
+        );
+
+        drop(hub);
+        drop(stranger_hub);
+        for (shutdown, thread) in nodes {
+            let _ = shutdown.send(());
+            let _ = thread.join();
+        }
+        for base in &bases {
+            let _ = std::fs::remove_dir_all(base);
+        }
+        let _ = std::fs::remove_dir_all(&keystore);
+        println!("SURVIVOR-READY PASS: placement+anchor distributed 0600 to all holders; survivor resolves its share, probes roster peers to CanSign; flag-off byte-identical; stranger probe refused");
+    }
+
+    /// PLACEMENT POISONING IS REFUSED: only the agent's PROVISION-TIME dealer (the authorized
+    /// coordinator persisted when this holder's share was shipped) may install placement for the
+    /// agent. A rogue transport key -- even one passing the (stub) dealer authorizer -- gets a
+    /// refusal ACK and NO placement/anchor lands on disk (a fake placement would redirect future
+    /// ceremonies to attacker holders).
+    #[test]
+    fn rogue_placement_publisher_is_refused() {
+        use crate::keyset_provisioning::placement_from_roster;
+        use crate::keyset_provisioning::HolderRosterEntry;
+
+        const AG: &str = "agent-placement-poison";
+        let ks = keyset();
+        let kps = three_kps(&ks);
+        let relay = InMemoryRelay::new();
+        let dealer = Keys::generate();
+        let holder = Keys::generate();
+        let rogue = Keys::generate();
+        let base = temp_keystore_base("poison-holder");
+
+        // The holder node runs with the PERMISSIVE stub authorizer: the provenance bind (sender ==
+        // authorized coordinator) must hold on its own, not lean on the dealer allowlist.
+        let (shutdown_tx, node) = spawn_holder_node(&relay, &holder, &base, allow_all_dealers());
+
+        // LEGIT provision-time root of trust: the dealer ships holder 2's share (persists the
+        // authorized coordinator on the holder).
+        let addr = format!("{}@inmem", holder.public_key().to_hex());
+        let idx = crate::quorum_signer::identifier_to_u16(kps[1].identifier());
+        let kp_json = serde_json::to_vec(&kps[1]).expect("serialize KeyPackage");
+        let legit_sink = RemoteShareSink::start(
+            relay.endpoint(dealer.public_key()),
+            dealer.clone(),
+            AG,
+            &addr,
+            "holder-2",
+            DEFAULT_WIRE_TIMEOUT,
+        )
+        .expect("legit sink");
+        legit_sink.put_share(idx, &kp_json).expect("ship the share");
+
+        // A syntactically VALID placement + anchor (the rogue is not sloppy) naming this holder.
+        let others: Vec<Keys> = (0..2).map(|_| Keys::generate()).collect();
+        let placement = placement_from_roster(&[
+            HolderRosterEntry {
+                label: "holder-1".into(),
+                address: format!("{}@inmem", others[0].public_key().to_hex()),
+            },
+            HolderRosterEntry { label: "holder-2".into(), address: addr.clone() },
+            HolderRosterEntry {
+                label: "holder-3".into(),
+                address: format!("{}@inmem", others[1].public_key().to_hex()),
+            },
+        ])
+        .expect("valid rogue placement");
+        let anchor_file = temp_keystore_base("poison-anchor").join("group_pubkeys.json");
+        crate::frost_identity::save_pubkeys(&ks.pubkeys, &anchor_file).expect("write anchor");
+        let anchor_bytes = std::fs::read(&anchor_file).expect("anchor bytes");
+
+        // The ROGUE ships the placement: refused (its ack says no), and nothing lands on disk.
+        let rogue_sink = RemoteShareSink::start(
+            relay.endpoint(rogue.public_key()),
+            rogue.clone(),
+            AG,
+            &addr,
+            "holder-2".to_string(),
+            DEFAULT_WIRE_TIMEOUT,
+        )
+        .expect("rogue sink");
+        let refused = rogue_sink.ship_placement(&anchor_bytes, &placement);
+        assert!(refused.is_err(), "a rogue (non-coordinator) placement ship must be refused");
+        let agent_dir = holder_share_dir(&base, AG);
+        assert!(
+            !agent_dir.join("placement.json").is_file(),
+            "no placement.json may land from a rogue publisher"
+        );
+        assert!(
+            !agent_dir.join("group_pubkeys.json").is_file(),
+            "no anchor may land from a rogue publisher"
+        );
+
+        // The LEGIT dealer's placement ship SUCCEEDS (control) and is IDEMPOTENT; a MUTATED
+        // placement from the same dealer is refused (an established placement is never rewritten).
+        legit_sink.ship_placement(&anchor_bytes, &placement).expect("legit placement installs");
+        assert!(agent_dir.join("placement.json").is_file());
+        assert!(agent_dir.join("group_pubkeys.json").is_file());
+        legit_sink
+            .ship_placement(&anchor_bytes, &placement)
+            .expect("re-shipping the identical placement is idempotent");
+        let mut mutated = placement.clone();
+        mutated.holders[2].address = format!("{}@inmem", Keys::generate().public_key().to_hex());
+        assert!(
+            legit_sink.ship_placement(&anchor_bytes, &mutated).is_err(),
+            "an established placement must never be rewritten (re-pointing a ceremony = poisoning)"
+        );
+        assert_eq!(
+            crate::keyset_provisioning::load_placement(&agent_dir).expect("placement intact"),
+            placement,
+            "the established placement must be unchanged after the rewrite attempt"
+        );
+
+        let _ = shutdown_tx.send(());
+        drop(legit_sink);
+        drop(rogue_sink);
+        let _ = node.join();
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(anchor_file.parent().unwrap());
+        println!("PLACEMENT-PROVENANCE PASS: rogue ship refused (nothing on disk); legit dealer installs idempotently; established placement never rewritten");
+    }
+
+    /// SELF-IN-ROSTER (fail closed): a holder REFUSES a placement whose roster does not name its
+    /// own transport key at the identifier of the share it holds -- installing it would leave this
+    /// node claiming survivor readiness for a quorum it is not part of.
+    #[test]
+    fn placement_that_omits_this_holder_is_refused() {
+        use crate::keyset_provisioning::placement_from_roster;
+        use crate::keyset_provisioning::HolderRosterEntry;
+
+        const AG: &str = "agent-omitted-holder";
+        let ks = keyset();
+        let kps = three_kps(&ks);
+        let relay = InMemoryRelay::new();
+        let dealer = Keys::generate();
+        let holder = Keys::generate();
+        let base = temp_keystore_base("omitted-holder");
+        let (shutdown_tx, node) = spawn_holder_node(&relay, &holder, &base, allow_all_dealers());
+
+        let addr = format!("{}@inmem", holder.public_key().to_hex());
+        let idx = crate::quorum_signer::identifier_to_u16(kps[1].identifier());
+        let kp_json = serde_json::to_vec(&kps[1]).expect("serialize KeyPackage");
+        let sink = RemoteShareSink::start(
+            relay.endpoint(dealer.public_key()),
+            dealer.clone(),
+            AG,
+            &addr,
+            "holder-2",
+            DEFAULT_WIRE_TIMEOUT,
+        )
+        .expect("sink");
+        sink.put_share(idx, &kp_json).expect("ship the share");
+
+        // A placement that does NOT name this holder anywhere in its roster.
+        let strangers: Vec<Keys> = (0..3).map(|_| Keys::generate()).collect();
+        let placement = placement_from_roster(
+            &strangers
+                .iter()
+                .enumerate()
+                .map(|(i, k)| HolderRosterEntry {
+                    label: format!("holder-{}", i + 1),
+                    address: format!("{}@inmem", k.public_key().to_hex()),
+                })
+                .collect::<Vec<_>>(),
+        )
+        .expect("valid placement without this holder");
+        let anchor_file = temp_keystore_base("omitted-anchor").join("group_pubkeys.json");
+        crate::frost_identity::save_pubkeys(&ks.pubkeys, &anchor_file).expect("write anchor");
+        let anchor_bytes = std::fs::read(&anchor_file).expect("anchor bytes");
+
+        assert!(
+            sink.ship_placement(&anchor_bytes, &placement).is_err(),
+            "a placement whose roster omits this holder must be refused"
+        );
+        let agent_dir = holder_share_dir(&base, AG);
+        assert!(!agent_dir.join("placement.json").is_file(), "nothing may land from a refused ship");
+
+        let _ = shutdown_tx.send(());
+        drop(sink);
+        let _ = node.join();
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(anchor_file.parent().unwrap());
+        println!("SELF-IN-ROSTER PASS: a placement omitting this holder's transport key is refused, nothing installed");
+    }
+
+    /// OFF-ROSTER SELF => `StalePlacement` (fail closed, the existing verdict): a survivor whose
+    /// resolved share identifier is NOT in the local placement roster must not probe -- the
+    /// takeover gate returns `StalePlacement`, never a co-located fallback and never `CanSign`.
+    #[test]
+    fn off_roster_self_identifier_fails_closed_stale_placement() {
+        use crate::keyset_provisioning::{placement_from_roster, HolderRosterEntry};
+        use crate::quorum_probe::{takeover_readiness, ProbeDeadlines, QuorumReadiness};
+
+        const AG: &str = "agent-off-roster";
+        let ks = keyset();
+        let kps = three_kps(&ks);
+        let base = temp_keystore_base("off-roster");
+        let dir = holder_share_dir(&base, AG);
+
+        // Seal a share under an OFF-ROSTER index (7): the sealed layout claims a share no 3-holder
+        // placement can contain (identifiers are 1..=3 by shape).
+        let sink = LocalSealedSink::open(&dir, AG.to_string()).expect("open sealed store");
+        let kp_json = serde_json::to_vec(&kps[0]).expect("serialize KeyPackage");
+        sink.put_share(7, &kp_json).expect("seal an off-roster share");
+        let self_holder = resolve_self_holder(&base, AG).expect("the resolver reads the layout");
+        assert_eq!(self_holder.identifier, 7);
+
+        // Install a VALID placement + anchor beside it (identifiers 1..=3, none of them 7).
+        let others: Vec<Keys> = (0..3).map(|_| Keys::generate()).collect();
+        let placement = placement_from_roster(
+            &others
+                .iter()
+                .enumerate()
+                .map(|(i, k)| HolderRosterEntry {
+                    label: format!("holder-{}", i + 1),
+                    address: format!("{}@inmem", k.public_key().to_hex()),
+                })
+                .collect::<Vec<_>>(),
+        )
+        .expect("valid placement");
+        let anchor_file = temp_keystore_base("off-roster-anchor").join("group_pubkeys.json");
+        crate::frost_identity::save_pubkeys(&ks.pubkeys, &anchor_file).expect("write anchor");
+        let anchor_bytes = std::fs::read(&anchor_file).expect("anchor bytes");
+        crate::keyset_provisioning::install_survivor_placement(&dir, &anchor_bytes, &placement)
+            .expect("install the placement material");
+
+        // The takeover gate: off-roster self -> StalePlacement (before any probe is dialed).
+        let relay = InMemoryRelay::new();
+        let me = Keys::generate();
+        let hub = CoordinatorRelayHub::start(
+            relay.endpoint(me.public_key()),
+            me.clone(),
+            AG,
+            DEFAULT_WIRE_TIMEOUT,
+        )
+        .expect("hub");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let readiness = rt.block_on(takeover_readiness(
+            AG,
+            &dir,
+            true,
+            Some(self_holder),
+            Some(&hub),
+            ProbeDeadlines::seconds_scale(),
+        ));
+        assert_eq!(
+            readiness,
+            QuorumReadiness::StalePlacement,
+            "an off-roster self identifier must fail closed as StalePlacement"
+        );
+
+        drop(hub);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(anchor_file.parent().unwrap());
+        println!("OFF-ROSTER PASS: resolved self identifier outside the roster -> StalePlacement (fail closed)");
     }
 }

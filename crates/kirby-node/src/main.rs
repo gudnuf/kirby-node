@@ -350,6 +350,29 @@ enum Command {
         #[arg(long, default_value_t = 30)]
         timeout_secs: u64,
     },
+    /// Run this node as a DISTRIBUTED-FROST HOLDER endpoint: serve the share-sink surface
+    /// (receive + seal shipped shares from the authorized dealer, attest possession, install
+    /// distributed placement material) and answer takeover-admission liveness probes for the
+    /// shares it holds — the minimal "be provisionable + be probed as a live holder" node.
+    /// Live co-sign ceremony serving is the co-sign hub lane's, not this entry point's.
+    /// GATED on `identity.distributed_signing_enabled = true` (default FALSE): flag off =>
+    /// LOUD refusal, no relay/keystore side effect. Touches ONLY the FROST holder-share
+    /// surface (never treasury/spend); a holder NEVER returns share plaintext.
+    Holder {
+        /// The kirby.toml naming this node's transport identity + relay. Omit for ./kirby.toml
+        /// / zero-config defaults.
+        #[arg(long)]
+        config: Option<std::path::PathBuf>,
+        /// The AUTHORIZED DEALER transport pubkey (hex): the ONLY key this holder accepts share
+        /// ships / placement installs from. REQUIRED — there is no trust-on-first-use default
+        /// (fail closed).
+        #[arg(long)]
+        dealer: String,
+        /// The holder-local base dir for sealed shares (per-agent subdirs,
+        /// `<base>/agent-<agent_id>/`). Defaults to `<durable-state-root>/holder-shares`.
+        #[arg(long)]
+        keystore_base: Option<std::path::PathBuf>,
+    },
     /// INTERNAL (not for direct use): the privileged eBPF egress-byte meter, run
     /// by the daemon through sudo (the D-7 path) because loading and attaching
     /// eBPF needs CAP_BPF the unprivileged daemon lacks. It loads the embedded TC
@@ -661,6 +684,7 @@ fn main() -> anyhow::Result<()> {
             init_tracing();
             run_fund_wallet_cmd(config, amount_sats)
         }
+        Command::Holder { config, dealer, keystore_base } => run_holder_cmd(config, dealer, keystore_base),
         Command::ProvisionDistributed { config, agent_id, keystore_dir, holders, timeout_secs } => {
             init_tracing();
             run_provision_distributed_cmd(config, agent_id, keystore_dir, holders, timeout_secs)
@@ -782,6 +806,85 @@ fn ensure_distributed_provisioning_enabled(
         );
     }
     Ok(())
+}
+
+/// The `holder` ON-gate: the holder endpoint engages ONLY when the config EXPLICITLY sets
+/// `identity.distributed_signing_enabled = true` (default FALSE). With the flag off this is a
+/// LOUD refusal — no relay connection, no keystore side effect, daemon behavior byte-identical.
+/// Split out (not inlined) so the gate is unit-testable without a relay.
+fn ensure_distributed_holder_enabled(
+    config: &kirby_node::config::KirbyConfig,
+) -> anyhow::Result<()> {
+    if !config.identity.distributed_signing_enabled {
+        anyhow::bail!(
+            "the holder endpoint is gated on `identity.distributed_signing_enabled = true` in \
+             the config (it defaults FALSE). Refusing to serve holder shares for a distributed \
+             signing path that could not engage (fail closed; no relay or keystore side effect)."
+        );
+    }
+    Ok(())
+}
+
+/// `kirby-node holder`: the production HOLDER-NODE entry point
+/// ([`kirby_node::relay_transport::run_holder_node`]). Loads the config, enforces the
+/// distributed-signing ON-gate, pins the ONE authorized dealer transport pubkey (`--dealer`,
+/// required — never the allow-all stub), and serves the share-sink + placement-install +
+/// takeover-probe surfaces over the node's persistent relay connection until Ctrl-C.
+#[tokio::main]
+async fn run_holder_cmd(
+    config_path: Option<std::path::PathBuf>,
+    dealer_hex: String,
+    keystore_base: Option<std::path::PathBuf>,
+) -> anyhow::Result<()> {
+    use kirby_node::config::{ConfigRole, KirbyConfig};
+    use kirby_node::nerve::NodeIdentity;
+    use kirby_node::relay_transport::{run_holder_node, DealerAuthorizer, NostrRelayConn};
+    use nostr_sdk::prelude::PublicKey;
+    use std::sync::Arc;
+
+    let config = KirbyConfig::load_or_default(config_path.as_deref(), ConfigRole::FleetHost)?;
+
+    // THE HARD GATE, before any side effect: default-off, explicit opt-in only.
+    ensure_distributed_holder_enabled(&config)?;
+
+    // The pinned dealer allowlist (fail closed): ONLY this transport key may ship shares or
+    // placement material to this holder. Parsed up front so a typo dies before any connection.
+    let dealer = PublicKey::from_hex(dealer_hex.trim())
+        .map_err(|e| anyhow::anyhow!("--dealer is not a valid transport pubkey hex: {e}"))?;
+    let authorize: DealerAuthorizer =
+        Arc::new(move |_agent_id: &str, sender: &PublicKey| sender == &dealer);
+
+    // The holder's sealed-share base: --keystore-base, else a stable durable-state-root home
+    // (NEVER a tmpfs; a sealed custody share on /tmp is loss on reboot, same as FIX 2).
+    let keystore_base = keystore_base
+        .unwrap_or_else(|| kirby_node::boot::state_root().join("holder-shares"));
+
+    // This holder's transport identity = the node's stable Nostr key (the SAME key a placement
+    // address names for this holder on both the provision and sign sides).
+    let key_path = NodeIdentity::resolve_key_path(
+        config.identity.key_path.as_deref(),
+        &config.identity.treasury_dir(),
+    );
+    let node = NodeIdentity::load_or_create(&key_path)?;
+    let holder_keys = node.keys().clone();
+
+    let conn = NostrRelayConn::new(node.public_key(), vec![config.relay.url.clone()])?;
+    conn.ensure_connected().await?;
+    println!(
+        "holder node UP: transport {} keystore-base {} dealer {} relay {}",
+        node.public_key().to_hex(),
+        keystore_base.display(),
+        dealer.to_hex(),
+        config.relay.url
+    );
+
+    // Run until Ctrl-C (the shutdown seam run_holder_node already has).
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = shutdown_tx.send(());
+    });
+    run_holder_node(&holder_keys, &keystore_base, conn, authorize, shutdown_rx).await
 }
 
 /// `kirby-node provision-distributed`: the production entry point for
@@ -2975,6 +3078,42 @@ mod fund_wallet_cli_tests {
             super::ensure_distributed_provisioning_enabled(&enabled).is_ok(),
             "an explicitly enabled config must pass the gate"
         );
+    }
+
+    /// THE HOLDER-NODE GATE: `kirby-node holder` REFUSES unless the config EXPLICITLY sets
+    /// `identity.distributed_signing_enabled = true` (default FALSE — the same never-flip flag
+    /// every distributed surface hangs off). Flag off => loud refusal, no relay/keystore side
+    /// effect, byte-identical daemon behavior.
+    #[test]
+    fn holder_cmd_refuses_unless_flag_explicitly_enabled() {
+        let default_cfg = kirby_node::config::KirbyConfig::default();
+        assert!(
+            super::ensure_distributed_holder_enabled(&default_cfg).is_err(),
+            "the default (flag-off) config must refuse the holder entry point (fail closed)"
+        );
+        let mut enabled = default_cfg;
+        enabled.identity.distributed_signing_enabled = true;
+        assert!(
+            super::ensure_distributed_holder_enabled(&enabled).is_ok(),
+            "an explicitly enabled config must pass the holder gate"
+        );
+    }
+
+    /// `kirby-node holder` parses: requires --dealer (the fail-closed provisioning allowlist);
+    /// omitting it is a parse error (no trust-on-first-use default).
+    #[test]
+    fn holder_cmd_requires_dealer() {
+        let res = Cli::try_parse_from(["kirby-node", "holder"]);
+        assert!(res.is_err(), "holder without --dealer must fail to parse (fail closed)");
+        let ok = Cli::try_parse_from([
+            "kirby-node",
+            "holder",
+            "--dealer",
+            "aa".repeat(32).as_str(),
+            "--keystore-base",
+            "/tmp/kirby-holder-base",
+        ]);
+        assert!(ok.is_ok(), "holder with --dealer + --keystore-base must parse");
     }
 }
 

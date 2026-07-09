@@ -16,6 +16,9 @@
 //! + the stub tenant launcher, so no VM or child process is needed).
 
 use std::sync::Arc;
+// Used only by the linux-gated real-VM arm below; gate the import so macOS (where that test is
+// cfg'd out) stays `clippy -D warnings` clean.
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 use kirby_node::boot::treasury_path_for_agent;

@@ -1151,6 +1151,79 @@ fn try_load_placement(keystore_dir: &Path) -> anyhow::Result<Option<PlacementMan
     Ok(Some(load_placement(keystore_dir)?))
 }
 
+/// Read the RAW BYTES of the identity anchor (`group_pubkeys.json`) from a keystore dir --
+/// the exact on-disk form placement DISTRIBUTION ships to every holder, so the survivor's copy
+/// is byte-identical to the dealer's. Bounded + symlink-safe (reuses [`read_share_file`]'s
+/// hardening; the anchor is small public JSON but lives in the keystore, so same discipline).
+pub(crate) fn read_anchor_bytes(keystore_dir: &Path) -> anyhow::Result<Vec<u8>> {
+    let path = pubkeys_path(keystore_dir);
+    read_share_file(&path)
+        .with_context(|| format!("read the identity anchor {}", path.display()))
+}
+
+/// Install DISTRIBUTED placement material (the PUBLIC identity anchor + the placement manifest)
+/// into a SURVIVOR node's per-agent dir -- the receiver-side write of placement distribution.
+/// After this, `admit_takeover`'s quorum-probe precondition can run on `dir`
+/// ([`load_placement`] + [`is_distributed_keystore`] + [`load_group_q_at`] all read this layout).
+///
+/// FAIL-CLOSED INVARIANTS (the caller -- the holder's share-frame handler -- has ALREADY
+/// authenticated the SENDER as the agent's provision-time dealer; this function guards the DATA
+/// and the DISK):
+///   * the anchor bytes must parse as a real `PublicKeyPackage` (garbage never lands on disk);
+///   * the manifest must be shape-valid (3 entries, identifiers 1..=3, distinct labels+addresses);
+///   * an ESTABLISHED anchor or placement is NEVER rewritten with DIFFERENT content (a rewrite
+///     re-points future ceremonies -- the placement-poisoning move); identical re-installs are
+///     idempotent no-ops (a re-provision heals a partial install);
+///   * WRITE ORDER: anchor FIRST, placement LAST. `placement.json` presence is the distributed
+///     marker the takeover gate keys off ([`is_distributed_keystore`]), so a surviving placement
+///     implies the anchor beside it was written (the survivor-side analog of the provisioner's
+///     placement-before-anchor ordering).
+///
+/// Both files land 0600 via [`write_file_0600`] (uniform keystore posture; neither is secret).
+pub(crate) fn install_survivor_placement(
+    dir: &Path,
+    anchor_bytes: &[u8],
+    manifest: &PlacementManifest,
+) -> anyhow::Result<()> {
+    manifest.validate_shape().context("distributed placement manifest is malformed")?;
+    crate::frost_identity::parse_pubkeys_bytes(anchor_bytes)
+        .context("distributed identity anchor does not parse as a FROST PublicKeyPackage")?;
+
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("create survivor placement dir {}", dir.display()))?;
+
+    // NEVER re-root an established identity: an existing anchor with DIFFERENT bytes is refused
+    // (an attacker re-shipping a new Q would hijack the survivor's takeover identity).
+    let anchor_path = pubkeys_path(dir);
+    if anchor_path.is_file() {
+        let existing = read_share_file(&anchor_path)
+            .with_context(|| format!("read the established anchor {}", anchor_path.display()))?;
+        if existing != anchor_bytes {
+            anyhow::bail!(
+                "an identity anchor is already established at {} and the shipped one differs; \
+                 refusing to re-root the agent's identity (never rewrite an established anchor)",
+                anchor_path.display()
+            );
+        }
+    }
+    // NEVER rewrite an established placement with different content (re-pointing the roster
+    // redirects future ceremonies/probes -- the poisoning move). Identical => idempotent.
+    if let Some(existing) = try_load_placement(dir)? {
+        if existing != *manifest {
+            anyhow::bail!(
+                "a placement manifest is already established at {} and the shipped one differs; \
+                 re-sharing to a new holder set is not supported (refusing the rewrite)",
+                placement_path(dir).display()
+            );
+        }
+    }
+
+    // Anchor FIRST, placement LAST (see the ordering invariant above).
+    write_file_0600(&anchor_path, anchor_bytes)?;
+    save_placement(dir, manifest)?;
+    Ok(())
+}
+
 /// Provision (or idempotently reload) a per-agent FROST keyset whose 3 shares are DISTRIBUTED to
 /// `sinks` (one per holder host), recording the holder roster in `placement.json` beside the
 /// node-local anchor. Returns the agent's PUBLIC [`FrostIdentity`] (its Q + npub).
