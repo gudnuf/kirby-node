@@ -97,6 +97,7 @@ pub const DEFAULT_WIRE_TIMEOUT: Duration = Duration::from_secs(10);
 ///     subscription (after immediately re-arming the same-id REQ -- the CLOSED-bounce).
 ///   * [`RelayHolderTransport::recv`] returns it when the hub actor poisoned the in-flight reply
 ///     routes ([`crate::remote_holder::ROUND_SUB_CLOSED`]) on that same CLOSED.
+///
 /// The hub actor and the holder-server loop treat it as NON-fatal (poison / log + keep looping,
 /// the connection re-armed itself); only a real connection death still tears them down.
 #[derive(Debug, Clone)]
@@ -648,6 +649,14 @@ impl AgentCosign {
         self.hub.is_some()
     }
 
+    /// The ONE shared co-sign hub (the agent's [`HolderTransportFactory`]), or `None` when not
+    /// engaged (co-located / inert / no keystore). In-crate only: the pub surfaces are
+    /// [`Self::load_signer`] / [`Self::load_ecdh`] and, for the fleet control-plane, the
+    /// [`NodeCosignProvider`] (which hands the hub to the quorum probe + the lease grantor).
+    pub(crate) fn hub(&self) -> Option<Arc<CoordinatorRelayHub>> {
+        self.hub.clone()
+    }
+
     /// The [`QuorumSigner`](crate::quorum_signer::QuorumSigner) for this agent's keystore, dispatched
     /// by the keystore shape. DISTRIBUTED => the MEMOIZED one hub-backed signer (shared across all
     /// sign sites: one routes map / one holder set). CO-LOCATED => a FRESH per-call signer
@@ -717,6 +726,142 @@ impl AgentCosign {
                 format!("load co-located QuorumEcdh from keystore {}", dir.display())
             }),
         }
+    }
+}
+
+/// The PRODUCTION per-node [`crate::remote_holder::CoSignFactoryProvider`]: the fleet
+/// control-plane's ONE source of live co-sign hubs, memoizing ONE [`AgentCosign`] per agent
+/// (built through the SAME assembly point the single-agent boot uses -- [`AgentCosign::build`]
+/// with the ON-flip flag set, since this provider exists ONLY when
+/// `identity.distributed_signing_enabled` is true).
+///
+/// Two engaged distributed sites consume it (per the `CoSignFactoryProvider` doc):
+///   * the fleet failover loop's takeover-admission quorum probe (`factory_for` -> the shared
+///     hub; probes ride session-scoped routes, clobber-free), and
+///   * the [`crate::relay_lease::RelayLeaseGrantor`]'s distributed lease claim (`signer_for` ->
+///     the MEMOIZED hub-backed signer; sharing is mandatory -- a second independent distributed
+///     signer over the same hub would clobber the per-holder reply routes).
+///
+/// One hub per agent means ONE [`CeremonyGate`] per agent: every sign + ECDH + lease ceremony
+/// this node runs for that agent serializes on the SAME single-flight gate.
+///
+/// FAIL-CLOSED: an agent whose keystore is NOT distributed-shaped (or unreadable) yields an
+/// error, never a co-located fallback (failures are NOT memoized, so a keystore that appears
+/// later -- e.g. right after a distributed provision -- is retried fresh).
+///
+/// RUNTIME REQUIREMENT (inherited from [`AgentCosign::build`]): `factory_for` / `signer_for`
+/// must be awaited on a LONG-LIVED runtime (the fleet control-plane's main runtime satisfies
+/// this) -- the hub's relay-pool tasks live on the runtime that first drives them.
+pub struct NodeCosignProvider {
+    /// This node's transport identity: the coordinator key every per-agent hub signs frames with
+    /// (the SAME node key the single-agent boot hands `AgentCosign::build`).
+    coordinator_keys: Keys,
+    /// The co-sign relay set every hub connects through.
+    relays: Vec<String>,
+    /// agent_id -> its FROST keystore dir (the fleet wiring passes the supervisor's own
+    /// `keystore_dir_for(instance_id_for(agent_id))` derivation; tests point at temp dirs).
+    keystore_resolver: Box<dyn Fn(&str) -> PathBuf + Send + Sync>,
+    /// The memoized per-agent coordinators (one hub + one memoized signer + one gate per agent).
+    cosigns: tokio::sync::Mutex<HashMap<String, Arc<AgentCosign>>>,
+}
+
+impl NodeCosignProvider {
+    /// Build the node's co-sign provider. Call ONLY when `identity.distributed_signing_enabled`
+    /// is true (the provider engages distributed signing for every distributed-shaped keystore it
+    /// is asked about; the flag gate lives at construction, exactly like `AgentCosign::build`).
+    pub fn new(
+        coordinator_keys: Keys,
+        relays: Vec<String>,
+        keystore_resolver: impl Fn(&str) -> PathBuf + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            coordinator_keys,
+            relays,
+            keystore_resolver: Box::new(keystore_resolver),
+            cosigns: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The MEMOIZED per-agent [`AgentCosign`]: built once (flag ON, this node's coordinator key,
+    /// the provider's relay set) and returned shared ever after. Fail-closed on a keystore that
+    /// is not distributed-shaped; failures are not memoized (retried fresh next call). The map
+    /// lock is held across the build, serializing concurrent first-calls for the same agent so
+    /// two racing sites can never stand up two hubs (builds are rare: once per agent per daemon).
+    pub async fn cosign_for(&self, agent_id: &str) -> anyhow::Result<Arc<AgentCosign>> {
+        let mut cosigns = self.cosigns.lock().await;
+        if let Some(existing) = cosigns.get(agent_id) {
+            return Ok(Arc::clone(existing));
+        }
+        let keystore_dir = (self.keystore_resolver)(agent_id);
+        let cosign = AgentCosign::build(
+            Some(keystore_dir.clone()),
+            self.coordinator_keys.clone(),
+            agent_id,
+            &self.relays,
+            // The provider exists ONLY when identity.distributed_signing_enabled is true (the
+            // fleet wiring constructs it under that gate), so engagement here mirrors the flag.
+            true,
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "build the co-sign coordinator for agent {agent_id} (keystore {})",
+                keystore_dir.display()
+            )
+        })?;
+        // FAIL-CLOSED: this provider serves ONLY engaged-distributed sites (the quorum probe +
+        // the distributed lease claim). A keystore that did not engage (co-located shape) must
+        // err here -- the callers' fail-closed contract is "no hub => no distributed signature,
+        // never a co-located fallback".
+        anyhow::ensure!(
+            cosign.is_distributed(),
+            "keystore {} for agent {agent_id} is not distributed-shaped (no placement.json): the \
+             co-sign provider serves only distributed keystores (fail closed)",
+            keystore_dir.display()
+        );
+        let arc = Arc::new(cosign);
+        cosigns.insert(agent_id.to_string(), Arc::clone(&arc));
+        Ok(arc)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::remote_holder::CoSignFactoryProvider for NodeCosignProvider {
+    /// The agent's live co-sign hub (the memoized [`AgentCosign`]'s [`CoordinatorRelayHub`]).
+    async fn factory_for(
+        &self,
+        agent_id: &str,
+    ) -> anyhow::Result<Arc<dyn HolderTransportFactory + Send + Sync>> {
+        let cosign = self.cosign_for(agent_id).await?;
+        let hub = cosign.hub().ok_or_else(|| {
+            // Unreachable by construction (cosign_for ensures is_distributed), kept fail-closed.
+            anyhow::anyhow!("co-sign coordinator for agent {agent_id} has no hub (not engaged)")
+        })?;
+        Ok(hub as Arc<dyn HolderTransportFactory + Send + Sync>)
+    }
+
+    /// The agent's MEMOIZED hub-backed distributed signer (OVERRIDES the fresh-build default:
+    /// hub-backed signer sharing is mandatory -- see [`AgentCosign`]). `keystore_dir` must match
+    /// the provider's own resolution for the agent (two derivations of the same layout); a
+    /// mismatch would sign under the WRONG keystore, so it fails closed instead.
+    async fn signer_for(
+        &self,
+        agent_id: &str,
+        keystore_dir: &Path,
+    ) -> anyhow::Result<Arc<crate::quorum_signer::QuorumSigner>> {
+        let resolved = (self.keystore_resolver)(agent_id);
+        anyhow::ensure!(
+            resolved == keystore_dir,
+            "keystore mismatch for agent {agent_id}: the caller asked to sign from {} but this \
+             provider resolves {} -- refusing (fail closed; the memoized signer is bound to the \
+             provider's keystore)",
+            keystore_dir.display(),
+            resolved.display()
+        );
+        let cosign = self.cosign_for(agent_id).await?;
+        cosign.load_signer().with_context(|| {
+            format!("load the memoized hub-backed distributed signer for agent {agent_id}")
+        })
     }
 }
 
@@ -4563,12 +4708,13 @@ mod tests {
     async fn nostr_conn_closed_bounce_is_loud_typed_and_rearm_recovers() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        // A guaranteed-free port we can restart a relay on (same trick as the reconnect teeth).
-        let port = {
-            let boot = MockRelay::run().await.expect("boot a throwaway relay to learn a free port");
-            port_of(&boot.url().await.to_string())
-            // boot dropped here: port free again
-        };
+        // A guaranteed-free port we can restart a relay on (bind :0, read it back, release --
+        // the same trick as tests/spawn_sub_reconnect.rs; a dropped MockRelay can hold its port).
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .expect("bind :0")
+            .local_addr()
+            .expect("local addr")
+            .port();
         let url = format!("ws://127.0.0.1:{port}");
         let rejecting = Arc::new(AtomicBool::new(false));
         let relay = run_fixed_port_relay_rejecting(port, rejecting.clone()).await;
@@ -4637,13 +4783,13 @@ mod tests {
         let mut recovered = None;
         for _ in 0..30 {
             let _ = pub_conn.publish(aframe.clone()).await; // publisher may itself still be settling
-            match tokio::time::timeout(Duration::from_secs(1), conn.next_event()).await {
-                Ok(Ok(ev)) => {
-                    recovered = Some(ev);
-                    break;
-                }
-                // Interleaved CLOSED errors (from re-arms racing the warm-up) are expected; keep going.
-                Ok(Err(_)) | Err(_) => {}
+            // Interleaved CLOSED errors (from re-arms racing the warm-up) and timeouts are
+            // expected while the relay settles; keep retrying until a frame lands.
+            if let Ok(Ok(ev)) =
+                tokio::time::timeout(Duration::from_secs(1), conn.next_event()).await
+            {
+                recovered = Some(ev);
+                break;
             }
         }
         let recovered = recovered.expect(

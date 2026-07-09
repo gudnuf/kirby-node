@@ -253,14 +253,38 @@ pub trait HolderTransportFactory {
 /// connection; the tests supply an in-process fleet); everywhere else it is absent, so the co-located
 /// path never constructs a hub. Per-agent because the hub coordinates ONE agent's holder roster (its
 /// `#p`-addressed co-sign subscription), while a node's grantor/fleet-loop serve many agents.
+///
+/// ASYNC because the PRODUCTION provider ([`crate::relay_transport::NodeCosignProvider`]) builds
+/// the per-agent hub lazily over a live relay connection (connect + subscribe before the first
+/// ceremony), memoized so every later call returns the SAME hub. The in-process test providers
+/// return an already-built fleet.
+#[async_trait::async_trait]
 pub trait CoSignFactoryProvider: Send + Sync {
     /// The co-sign hub for `agent_id`'s quorum, or an error if one cannot be established (dialed
     /// fail-closed by the caller: no factory => no distributed signature, never a co-located
     /// fallback on a distributed keystore).
-    fn factory_for(
+    async fn factory_for(
         &self,
         agent_id: &str,
     ) -> anyhow::Result<Arc<dyn HolderTransportFactory + Send + Sync>>;
+
+    /// The DISTRIBUTED [`crate::quorum_signer::QuorumSigner`] for `agent_id`'s keystore over this
+    /// provider's transport. The default builds a fresh signer over [`Self::factory_for`] (the
+    /// in-process test providers); the PRODUCTION provider OVERRIDES it to return the per-agent
+    /// MEMOIZED hub-backed signer ([`crate::relay_transport::AgentCosign::load_signer`]) --
+    /// hub-backed signer SHARING is mandatory: two independent distributed signers over the same
+    /// hub would clobber each other's per-holder reply routes (see `AgentCosign`).
+    async fn signer_for(
+        &self,
+        agent_id: &str,
+        keystore_dir: &std::path::Path,
+    ) -> anyhow::Result<Arc<crate::quorum_signer::QuorumSigner>> {
+        let factory = self.factory_for(agent_id).await?;
+        Ok(Arc::new(crate::keyset_provisioning::load_quorum_signer_distributed(
+            keystore_dir,
+            factory.as_ref(),
+        )?))
+    }
 }
 
 /// The coordinator-side PROXY for a holder whose share lives on another machine.

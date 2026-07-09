@@ -599,7 +599,7 @@ impl RelayLeaseGrantor {
         // quorum (byte-identical to before); a DISTRIBUTED keystore signs under the NETWORK quorum
         // when engaged and FAILS CLOSED otherwise (never from stale local shares). Build a
         // single-agent authority that signs THIS agent's lease under THAT Q.
-        let signer = Arc::new(self.load_lease_signer(agent_id, keystore_dir)?);
+        let signer = self.load_lease_signer(agent_id, keystore_dir).await?;
         let authority = RelayLeaseAuthority::single_agent(self.node_id, agent_id, signer);
         let event = authority.claim(agent_id, term).await?;
         self.publisher
@@ -618,21 +618,21 @@ impl RelayLeaseGrantor {
     /// co-located): a lease is the single-writer OWNERSHIP fence, so a distributed-shaped keystore
     /// must never sign one from local (possibly stale) shares -- lifting the wall means routing to
     /// the network quorum, never relaxing to a co-located fallback.
-    fn load_lease_signer(
+    async fn load_lease_signer(
         &self,
         agent_id: &str,
         keystore_dir: &std::path::Path,
-    ) -> anyhow::Result<QuorumSigner> {
+    ) -> anyhow::Result<Arc<QuorumSigner>> {
         if !crate::keyset_provisioning::is_distributed_keystore(keystore_dir) {
             // CO-LOCATED: byte-identical to the pre-#49 lease path.
-            return crate::keyset_provisioning::load_quorum_signer_at(keystore_dir).with_context(
-                || {
+            return crate::keyset_provisioning::load_quorum_signer_at(keystore_dir)
+                .map(Arc::new)
+                .with_context(|| {
                     format!(
                         "load the co-located per-agent quorum for {agent_id} from {} to sign its lease",
                         keystore_dir.display()
                     )
-                },
-            );
+                });
         }
         // DISTRIBUTED keystore: sign the ownership lease ONLY under the network quorum. Fail closed
         // if the ON-flip flag is off (the stale-share guard: never sign a distributed-shaped
@@ -657,17 +657,17 @@ impl RelayLeaseGrantor {
                 keystore_dir.display()
             )
         })?;
-        let factory = provider.factory_for(agent_id).with_context(|| {
-            format!("establish the co-sign hub for {agent_id} to sign its distributed lease")
-        })?;
-        crate::keyset_provisioning::load_quorum_signer_distributed(keystore_dir, factory.as_ref())
-            .with_context(|| {
-                format!(
-                    "build the distributed quorum signer for {agent_id} from {} to sign its lease \
-                     under the network quorum",
-                    keystore_dir.display()
-                )
-            })
+        // Through the provider's `signer_for` seam: the PRODUCTION provider returns the per-agent
+        // MEMOIZED hub-backed signer (`AgentCosign::load_signer` -- sharing is mandatory: a second
+        // independent distributed signer over the same hub would clobber the per-holder reply
+        // routes); the in-process test providers build fresh over their fleet.
+        provider.signer_for(agent_id, keystore_dir).await.with_context(|| {
+            format!(
+                "build the distributed quorum signer for {agent_id} from {} (via its co-sign hub) \
+                 to sign its lease under the network quorum",
+                keystore_dir.display()
+            )
+        })
     }
 }
 

@@ -2337,8 +2337,9 @@ mod tests {
     /// A [`crate::remote_holder::CoSignFactoryProvider`] that hands the distributed lease claim the
     /// SAME in-process holder fleet the sign path uses (the co-sign hub, in production).
     struct ReviveFleetProvider(std::sync::Arc<crate::remote_holder::InProcessHolderFleet>);
+    #[async_trait::async_trait]
     impl crate::remote_holder::CoSignFactoryProvider for ReviveFleetProvider {
-        fn factory_for(
+        async fn factory_for(
             &self,
             _agent_id: &str,
         ) -> anyhow::Result<
@@ -2879,6 +2880,169 @@ mod tests {
         }
         println!(
             "INC2a E2E PASS: a distributed-keystore agent wired via AgentCosign signed a Q-valid event over a real relay (== in-process golden)"
+        );
+    }
+
+    /// ★ LIVE-HUB CONTROL-PLANE E2E (the Prompt-B acceptance tooth): with the flag ON, a
+    /// DISTRIBUTED agent runs a FULL takeover-admission quorum probe AND a lease-claim ceremony
+    /// over the LIVE co-sign hub, end-to-end -- 3 real holder-servers over a real loopback relay,
+    /// dialed through the PRODUCTION [`NodeCosignProvider`] (the same provider the fleet
+    /// control-plane wires into the failover loop + the RelayLeaseGrantor):
+    ///   (1) `takeover_readiness` (the failover loop's gate-(a) seam) probes the placement
+    ///       holders through `factory_for`'s live hub -> `CanSign`.
+    ///   (2) `RelayLeaseGrantor::with_distributed_signing(true, provider)` claims the term+2
+    ///       lease: FROST-signed under the NETWORK quorum over the SAME hub, publishes, verifies
+    ///       under Q. A second claim (the heartbeat shape) reuses the MEMOIZED hub-backed signer.
+    ///   (3) Memoization is asserted structurally: `factory_for` twice -> the SAME hub;
+    ///       `signer_for` twice -> the SAME signer (hub-backed sharing is mandatory).
+    /// Fail-closed contrast: a co-located keystore through the provider errs (never a hub).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn live_hub_admission_probe_and_lease_claim_end_to_end() {
+        use crate::quorum_probe::{takeover_readiness, ProbeDeadlines, QuorumReadiness, SelfHolder};
+        use crate::relay_lease::RelayLeaseGrantor;
+        use crate::relay_transport::NodeCosignProvider;
+        use crate::remote_holder::CoSignFactoryProvider as _;
+        use std::sync::{Arc, Mutex};
+
+        const NODE_B: crate::lease::LeaseNodeId = 2;
+
+        let (anchor, dirs) = dist_dirs("live-hub-e2e");
+        let sinks = sealed_sinks(&dirs);
+        let holder_keys: Vec<Keys> = (0..SHARE_COUNT).map(|_| Keys::generate()).collect();
+
+        let relay = MockRelay::run().await.expect("boot the in-process relay");
+        let url = relay.url().await.to_string();
+
+        // Provision the DISTRIBUTED keystore (anchor + relay-addressed placement; shares shipped).
+        let placement = relay_placement(&holder_keys, &url);
+        let id = provision_keyset_distributed(&anchor, &placement, &as_dyn(&sinks))
+            .expect("distributed provisioning");
+        let q_hex = hex::encode(id.q_bytes());
+        let pubkeys = FrostIdentity::load(&pubkeys_path(&anchor)).unwrap().pubkeys().clone();
+
+        // 3 real holder-servers over the real relay (each on its own machine-runtime).
+        let mut shutdowns = Vec::new();
+        let mut handles = Vec::new();
+        for i in 0..SHARE_COUNT as usize {
+            let (tx, h) = spawn_relay_holder(
+                holder_keys[i].clone(),
+                (i + 1) as u16,
+                &sinks[i],
+                pubkeys.clone(),
+                url.clone(),
+            )
+            .await;
+            shutdowns.push(tx);
+            handles.push(h);
+        }
+
+        // The PRODUCTION provider, exactly as the fleet control-plane builds it: the node's
+        // transport key as coordinator, the fleet relay set, and the supervisor's keystore
+        // derivation (here: this agent's anchor dir).
+        let anchor_for_resolver = anchor.clone();
+        let provider = Arc::new(NodeCosignProvider::new(
+            Keys::generate(),
+            vec![url.clone()],
+            move |aid: &str| {
+                assert_eq!(aid, INC2_AGENT, "one agent in this fleet");
+                anchor_for_resolver.clone()
+            },
+        ));
+
+        // (3a) MEMOIZED HUB: two factory_for calls hand back the SAME live hub.
+        let f1 = provider.factory_for(INC2_AGENT).await.expect("live hub via the provider");
+        let f2 = provider.factory_for(INC2_AGENT).await.expect("live hub again");
+        assert!(
+            Arc::ptr_eq(&f1, &f2),
+            "factory_for must memoize: ONE hub per agent (routes map + ceremony gate shared)"
+        );
+
+        // (1) THE FULL ADMISSION PROBE over the live hub: this node holds share 1 (the survivor),
+        // the probe proves a second live holder over the wire -> CanSign. The SAME
+        // takeover_readiness seam the fleet failover loop drives.
+        let readiness = takeover_readiness(
+            INC2_AGENT,
+            &anchor,
+            true, // distributed_signing_enabled: the flag is ON in this test
+            Some(SelfHolder { identifier: 1, share_loadable: true }),
+            Some(f1.as_ref()),
+            ProbeDeadlines::seconds_scale(),
+        )
+        .await;
+        assert_eq!(
+            readiness,
+            QuorumReadiness::CanSign,
+            "the live-hub quorum probe must prove the 2-of-3 over the real relay"
+        );
+
+        // (2) THE LEASE-CLAIM CEREMONY over the SAME live hub: the grantor (wired exactly as the
+        // fleet control-plane wires it) FROST-signs the term+2 ownership lease under the NETWORK
+        // quorum via the provider's memoized hub-backed signer.
+        let publisher = Arc::new(ReviveMemPublisher { events: Mutex::new(Vec::new()) });
+        let grantor = RelayLeaseGrantor::new(NODE_B, publisher.clone())
+            .with_distributed_signing(true, provider.clone());
+        let claimed = grantor
+            .claim_for(INC2_AGENT, NODE_B, 2, &anchor)
+            .await
+            .expect("claim the term+2 lease under the network quorum over the live hub");
+        assert_eq!((claimed.node_id, claimed.term), (NODE_B, 2));
+        let lease_event = publisher
+            .events
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("the claimed lease was published");
+        assert_eq!(
+            lease_event.pubkey, q_hex,
+            "the lease is signed under the agent's Q (the network quorum), not the node key"
+        );
+        assert_event_verifies_under_q(&lease_event, &anchor);
+
+        // The heartbeat shape: a SECOND claim reuses the SAME memoized signer + hub (no route
+        // clobber, no second gate) and still signs Q-valid.
+        let s1 = provider.signer_for(INC2_AGENT, &anchor).await.expect("memoized signer");
+        let s2 = provider.signer_for(INC2_AGENT, &anchor).await.expect("memoized signer again");
+        assert!(
+            Arc::ptr_eq(&s1, &s2),
+            "signer_for must return the MEMOIZED hub-backed signer (sharing is mandatory)"
+        );
+        let reclaimed = grantor
+            .claim_for(INC2_AGENT, NODE_B, 3, &anchor)
+            .await
+            .expect("a second (heartbeat-shaped) claim over the SAME memoized signer");
+        assert_eq!(reclaimed.term, 3);
+        let lease2 = publisher.events.lock().unwrap().last().cloned().expect("second lease");
+        assert_event_verifies_under_q(&lease2, &anchor);
+
+        // FAIL-CLOSED contrast: a CO-LOCATED keystore through the provider errs (never a hub, and
+        // never a co-located fallback signature on the provider path).
+        let colo = temp_keystore("live-hub-colo");
+        provision_keyset_at(&colo).expect("co-located provision");
+        let colo_provider = Arc::new(NodeCosignProvider::new(
+            Keys::generate(),
+            vec![url.clone()],
+            move |_aid: &str| colo.clone(),
+        ));
+        assert!(
+            colo_provider.factory_for("colo-agent").await.is_err(),
+            "a co-located keystore must FAIL CLOSED through the production provider"
+        );
+
+        for tx in shutdowns {
+            let _ = tx.send(());
+        }
+        drop(grantor);
+        drop(provider);
+        drop(colo_provider);
+        for h in handles {
+            let _ = h.join();
+        }
+        let _ = std::fs::remove_dir_all(anchor.parent().unwrap());
+        println!(
+            "LIVE-HUB E2E PASS: flag ON -> full admission probe (CanSign) + term+2/term+3 lease \
+             claims FROST-signed under Q over the LIVE co-sign hub via the production provider; \
+             hub + signer memoized; co-located fails closed"
         );
     }
 

@@ -957,16 +957,61 @@ async fn run_fleet_supervisor_cmd(
     let config = KirbyConfig::load_or_default(config_path.as_deref(), ConfigRole::FleetHost)?;
     tracing::info!(config = ?config_path, tenants = config.fleet.tenants.len(), "loaded fleet config");
 
+    // The node's durable transport identity, loaded ONCE up front: the N1 presence beacon signs
+    // with it (below), and -- when distributed signing is engaged -- it is the coordinator key
+    // every per-agent co-sign hub signs frames with (the NodeCosignProvider). Same key either way.
+    let node_identity = {
+        let treasury_dir = config.identity.treasury_dir();
+        std::fs::create_dir_all(&treasury_dir).ok();
+        let key_path =
+            nerve::NodeIdentity::resolve_key_path(config.identity.key_path.as_deref(), &treasury_dir);
+        nerve::NodeIdentity::load_or_create(&key_path)?
+    };
+
+    // The #49 ON-flip gate (`identity.distributed_signing_enabled`, default FALSE): when set, the
+    // fleet control-plane engages the LIVE co-sign hub layer -- ONE memoized per-agent
+    // AgentCosign (hub + hub-backed signer + the single-flight ceremony gate) serving BOTH
+    // engaged distributed sites: the failover loop's takeover-admission quorum probe and the
+    // grantor's distributed lease claim. FALSE => no provider is built and every path below is
+    // byte-identical to the co-located control-plane.
+    let distributed_signing_enabled = config.identity.distributed_signing_enabled;
+    let cosign_provider: Option<Arc<kirby_node::relay_transport::NodeCosignProvider>> =
+        if distributed_signing_enabled {
+            Some(Arc::new(kirby_node::relay_transport::NodeCosignProvider::new(
+                node_identity.keys().clone(),
+                vec![config.relay.url.clone()],
+                // The SAME keystore derivation the supervisor + failover admission gate use, so
+                // the provider's hub and the loop's readiness probe name one keystore per agent.
+                |agent_id: &str| {
+                    kirby_node::keyset_provisioning::keystore_dir_for(
+                        &kirby_node::fleet::instance_id_for(agent_id),
+                    )
+                },
+            )))
+        } else {
+            None
+        };
+
     // The relay-native lease grantor (#9): the supervisor CLAIMS each tenant's per-agent lease
     // by FROST-signing a Lease event (under the tenant's OWN quorum Q, loaded from the keystore
     // it provisions) and publishing it to the SAME fleet relay the nerve uses. No loopback Raft
     // cluster -- the relay does the NAT traversal, so this is the cross-machine failover floor.
+    // With distributed signing engaged, the grantor signs a DISTRIBUTED keystore's lease under
+    // the NETWORK quorum via the shared co-sign provider (fail-closed otherwise -- never from
+    // stale local shares).
     let publisher = std::sync::Arc::new(
         RelayLeasePublisher::connect(&config.relay.url)
             .await
             .context("connect the relay-lease publisher to the fleet relay")?,
     );
-    let grantor = std::sync::Arc::new(RelayLeaseGrantor::new(node_id, publisher));
+    let mut grantor_inner = RelayLeaseGrantor::new(node_id, publisher);
+    if let Some(provider) = &cosign_provider {
+        grantor_inner = grantor_inner.with_distributed_signing(
+            true,
+            Arc::clone(provider) as Arc<dyn kirby_node::remote_holder::CoSignFactoryProvider>,
+        );
+    }
+    let grantor = std::sync::Arc::new(grantor_inner);
 
     // The persisted allocator: restart-safe CIDs (never re-hand a live CID). Stored under
     // the node's treasury dir alongside the per-tenant treasuries.
@@ -1011,10 +1056,8 @@ async fn run_fleet_supervisor_cmd(
     let spawn_cfg = config.fleet.spawn.clone();
     let spawn_relay_url = config.relay.url.clone();
     let spawn_max_tenants = config.fleet.max_tenants as usize;
-    // The #49 ON-flip gate: the failover admission gate computes DISTRIBUTED readiness (own share +
-    // a bounded quorum probe) only when this is set. FALSE by default => co-located readiness,
-    // byte-identical to before. Captured before `config` moves into the supervisor.
-    let distributed_signing_enabled = config.identity.distributed_signing_enabled;
+    // (`distributed_signing_enabled` + the co-sign provider were captured/built up top, before
+    // the grantor -- the failover admission gate computes DISTRIBUTED readiness through them.)
 
     // N1 — NODE presence: the persistent daemon beacons its OWN node-level presence (signed by
     // the durable node identity key, NOT any agent's FROST key) on the fleet relay, on the
@@ -1024,11 +1067,9 @@ async fn run_fleet_supervisor_cmd(
     // shutdown sender is held until the control-plane loop below returns (the daemon's lifetime),
     // so the beacon runs for as long as the node does.
     let node_presence = {
-        let treasury_dir = config.identity.treasury_dir();
-        std::fs::create_dir_all(&treasury_dir).ok();
-        let key_path =
-            nerve::NodeIdentity::resolve_key_path(config.identity.key_path.as_deref(), &treasury_dir);
-        let identity = nerve::NodeIdentity::load_or_create(&key_path)?;
+        // The SAME durable node identity loaded up top (also the co-sign coordinator key when
+        // distributed signing is engaged).
+        let identity = node_identity;
         tracing::info!(
             npub = %identity.npub(),
             node_id = %config.node_id,
@@ -1106,7 +1147,7 @@ async fn run_fleet_supervisor_cmd(
         spawn_cfg,
         &spawn_relay_url,
         spawn_max_tenants,
-        distributed_signing_enabled,
+        cosign_provider,
         ledger,
     )
     .await;
@@ -1267,7 +1308,11 @@ async fn run_spawn_control_plane(
     spawn_cfg: kirby_node::config::SpawnConfig,
     relay_url: &str,
     max_tenants: usize,
-    distributed_signing_enabled: bool,
+    // The node's live co-sign hub source (ONE memoized AgentCosign per agent), present IFF
+    // `identity.distributed_signing_enabled` (its presence IS the #49 ON-flip gate here -- one
+    // fewer way for the flag and the wiring to disagree): the failover admission gate dials the
+    // quorum probe through it (the same provider the grantor's distributed lease claim rides).
+    cosign_provider: Option<std::sync::Arc<kirby_node::relay_transport::NodeCosignProvider>>,
     ledger: std::sync::Arc<kirby_node::spawn::SledSpawnLedger>,
 ) -> anyhow::Result<()> {
     use std::collections::HashSet;
@@ -1282,6 +1327,7 @@ async fn run_spawn_control_plane(
     use kirby_node::failover_detect::{detect_takeovers, drop_backed_off_verdicts};
     use kirby_node::keyset_provisioning::keystore_dir_for;
     use kirby_node::quorum_probe::{takeover_readiness, ProbeDeadlines};
+    use kirby_node::remote_holder::CoSignFactoryProvider as _;
     use kirby_node::relay_lease::{FleetLeaseObserver, LEASE_TTL_SECS};
     use kirby_node::spawn::{
         AllowlistAuthorizer, SeedFunder, SpawnConsumer, SpawnOutcome, TakeoverAdmission,
@@ -1519,20 +1565,52 @@ async fn run_spawn_control_plane(
                         &kirby_node::fleet::instance_id_for(&verdict.agent_id),
                     );
                     // Gate (a) readiness, via the ONE helper the revive integration test also drives
-                    // (`takeover_readiness`). CO-LOCATED (the only live path today: distributed
-                    // signing defaults off and no placement.json ships in prod) -> the unchanged
-                    // all-shares-local check, byte-identical to before #49. DISTRIBUTED (flag on +
-                    // placement present) -> this node's own share plus a bounded quorum probe. The
-                    // fleet loop cannot YET resolve this node's own placement identifier/share (the
-                    // holder-node layout that lands with cross-machine distribution) nor stand up a
-                    // live co-sign hub, so it passes `None`/`None`: distributed readiness stays
-                    // FAIL-CLOSED here until that ON-flip wiring lands, and co-located is unaffected.
+                    // (`takeover_readiness`). CO-LOCATED (the default: distributed signing is off
+                    // and no placement.json ships) -> the unchanged all-shares-local check,
+                    // byte-identical to before #49. DISTRIBUTED (flag on + placement present) ->
+                    // this node's own share plus a bounded quorum probe dialed through the LIVE
+                    // co-sign hub (the memoized per-agent NodeCosignProvider hub; probes ride
+                    // session-scoped routes, so they never clobber a live ceremony). A hub that
+                    // cannot be established reads as no-factory => the probe FAILS CLOSED
+                    // (QuorumUnreachable), never a co-located fallback. REMAINING GAP (named, not
+                    // hidden): the fleet loop still cannot resolve this node's own placement
+                    // identifier + share (the holder-node deployment layout that lands with
+                    // cross-machine share distribution), so `self_holder` stays `None` and
+                    // distributed ADMISSION stays fail-closed until that layout lands -- the
+                    // transport half (this hub) and the lease-claim half (the grantor) are live.
+                    let hub_factory: Option<
+                        std::sync::Arc<
+                            dyn kirby_node::remote_holder::HolderTransportFactory + Send + Sync,
+                        >,
+                    > = match &cosign_provider {
+                        Some(provider)
+                            if kirby_node::keyset_provisioning::is_distributed_keystore(
+                                &keystore_dir,
+                            ) =>
+                        {
+                            match provider.factory_for(&verdict.agent_id).await {
+                                Ok(factory) => Some(factory),
+                                Err(e) => {
+                                    tracing::warn!(
+                                        agent_id = %verdict.agent_id, error = %e,
+                                        "FLEET failover: no live co-sign hub for a distributed \
+                                         keystore; the quorum probe fails closed this tick"
+                                    );
+                                    None
+                                }
+                            }
+                        }
+                        _ => None,
+                    };
                     let readiness = takeover_readiness(
                         &verdict.agent_id,
                         &keystore_dir,
-                        distributed_signing_enabled,
+                        // The ON-flip gate: the provider exists IFF identity.distributed_signing_enabled.
+                        cosign_provider.is_some(),
                         None,
-                        None,
+                        hub_factory
+                            .as_deref()
+                            .map(|f| f as &dyn kirby_node::remote_holder::HolderTransportFactory),
                         ProbeDeadlines::seconds_scale(),
                     )
                     .await;
