@@ -762,7 +762,10 @@ pub struct NodeCosignProvider {
     /// `keystore_dir_for(instance_id_for(agent_id))` derivation; tests point at temp dirs).
     keystore_resolver: Box<dyn Fn(&str) -> PathBuf + Send + Sync>,
     /// The memoized per-agent coordinators (one hub + one memoized signer + one gate per agent).
-    cosigns: tokio::sync::Mutex<HashMap<String, Arc<AgentCosign>>>,
+    /// PER-AGENT single-flight cells (codex P3): the outer map lock is held only to fetch/insert
+    /// a cell, never across a build -- a slow first build for one agent cannot block hub lookups
+    /// (e.g. failover admission probes) for every other agent.
+    cosigns: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Arc<AgentCosign>>>>>,
 }
 
 impl NodeCosignProvider {
@@ -784,44 +787,50 @@ impl NodeCosignProvider {
 
     /// The MEMOIZED per-agent [`AgentCosign`]: built once (flag ON, this node's coordinator key,
     /// the provider's relay set) and returned shared ever after. Fail-closed on a keystore that
-    /// is not distributed-shaped; failures are not memoized (retried fresh next call). The map
-    /// lock is held across the build, serializing concurrent first-calls for the same agent so
-    /// two racing sites can never stand up two hubs (builds are rare: once per agent per daemon).
+    /// is not distributed-shaped; failures are not memoized (retried fresh next call). Builds are
+    /// single-flight PER AGENT (a `OnceCell` per agent id): concurrent first-calls for the SAME
+    /// agent can never stand up two hubs, and a slow build for one agent never blocks another's.
     pub async fn cosign_for(&self, agent_id: &str) -> anyhow::Result<Arc<AgentCosign>> {
-        let mut cosigns = self.cosigns.lock().await;
-        if let Some(existing) = cosigns.get(agent_id) {
-            return Ok(Arc::clone(existing));
-        }
-        let keystore_dir = (self.keystore_resolver)(agent_id);
-        let cosign = AgentCosign::build(
-            Some(keystore_dir.clone()),
-            self.coordinator_keys.clone(),
-            agent_id,
-            &self.relays,
-            // The provider exists ONLY when identity.distributed_signing_enabled is true (the
-            // fleet wiring constructs it under that gate), so engagement here mirrors the flag.
-            true,
-        )
-        .await
-        .with_context(|| {
-            format!(
-                "build the co-sign coordinator for agent {agent_id} (keystore {})",
-                keystore_dir.display()
-            )
-        })?;
-        // FAIL-CLOSED: this provider serves ONLY engaged-distributed sites (the quorum probe +
-        // the distributed lease claim). A keystore that did not engage (co-located shape) must
-        // err here -- the callers' fail-closed contract is "no hub => no distributed signature,
-        // never a co-located fallback".
-        anyhow::ensure!(
-            cosign.is_distributed(),
-            "keystore {} for agent {agent_id} is not distributed-shaped (no placement.json): the \
-             co-sign provider serves only distributed keystores (fail closed)",
-            keystore_dir.display()
-        );
-        let arc = Arc::new(cosign);
-        cosigns.insert(agent_id.to_string(), Arc::clone(&arc));
-        Ok(arc)
+        let cell = {
+            let mut cosigns = self.cosigns.lock().await;
+            Arc::clone(cosigns.entry(agent_id.to_string()).or_default())
+        };
+        let cosign = cell
+            .get_or_try_init(|| async {
+                let keystore_dir = (self.keystore_resolver)(agent_id);
+                let cosign = AgentCosign::build(
+                    Some(keystore_dir.clone()),
+                    self.coordinator_keys.clone(),
+                    agent_id,
+                    &self.relays,
+                    // The provider exists ONLY when identity.distributed_signing_enabled is true
+                    // (the fleet wiring constructs it under that gate), so engagement here
+                    // mirrors the flag.
+                    true,
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "build the co-sign coordinator for agent {agent_id} (keystore {})",
+                        keystore_dir.display()
+                    )
+                })?;
+                // FAIL-CLOSED: this provider serves ONLY engaged-distributed sites (the quorum
+                // probe + the distributed lease claim). A keystore that did not engage
+                // (co-located shape) must err here -- the callers' fail-closed contract is "no
+                // hub => no distributed signature, never a co-located fallback". An `Err` leaves
+                // the cell EMPTY, so a keystore that appears later is retried fresh.
+                anyhow::ensure!(
+                    cosign.is_distributed(),
+                    "keystore {} for agent {agent_id} is not distributed-shaped (no \
+                     placement.json): the co-sign provider serves only distributed keystores \
+                     (fail closed)",
+                    keystore_dir.display()
+                );
+                Ok(Arc::new(cosign))
+            })
+            .await?;
+        Ok(Arc::clone(cosign))
     }
 }
 
@@ -1062,6 +1071,28 @@ impl Drop for RelayHolderTransport {
 
 impl HolderTransport for RelayHolderTransport {
     fn send(&self, event: CoSignEvent) -> anyhow::Result<()> {
+        // DRAIN stale queued frames before this request goes out. A SIGNING route is persistent
+        // (installed by `connect`, lives for the hub), so its channel can hold frames no recv was
+        // waiting for: a subscription-death poison from a CLOSED that hit while the ceremony was
+        // idle/between rounds (codex P1 -- it must not fail a LATER ceremony), or a late reply
+        // from an abandoned round. One ceremony round is in flight per transport at a time
+        // (serialized by the ceremony gate), so anything queued BEFORE this send cannot be this
+        // request's reply -- dropping it is always correct, and it scopes the poison to exactly
+        // the recvs that were in flight when the CLOSED landed.
+        {
+            let rx = self
+                .reply_rx
+                .lock()
+                .map_err(|_| anyhow::anyhow!("relay holder transport reply channel poisoned"))?;
+            while let Ok(stale) = rx.try_recv() {
+                tracing::debug!(
+                    holder = %self.holder_pubkey.to_hex(),
+                    session_id = stale.session_id,
+                    round = stale.round,
+                    "co-sign transport: drained a stale queued frame before a new request"
+                );
+            }
+        }
         let frame = encode_cosign_frame(
             &self.agent_id,
             &event,
@@ -2415,6 +2446,18 @@ impl NostrRelayConn {
         Self::new(me, relays)
     }
 
+    /// This connection's persistent co-sign filter (`#p = me` + the kirby transport kinds) --
+    /// built in ONE place so the initial subscribe, the periodic re-arm, and the CLOSED-bounce
+    /// all REQ exactly the same thing.
+    fn cosign_filter(&self) -> Filter {
+        Filter::new()
+            .kinds([
+                Kind::from(kirby_proto::KIND_KIRBY_COSIGN),
+                Kind::from(kirby_proto::KIND_KIRBY_SHARE),
+            ])
+            .pubkey(self.me)
+    }
+
     /// Force connect + subscribe now (idempotent). Production connects lazily on first use; this
     /// lets a caller warm the persistent subscription up front on its OWN long-lived runtime --
     /// e.g. so a holder's `#p = me` subscription is live BEFORE any (ephemeral, un-stored)
@@ -2452,12 +2495,7 @@ impl NostrRelayConn {
                 // then bounds the wait so the first publish rides a live socket where one is reachable.
                 self.client.connect().await;
                 self.client.wait_for_connection(Duration::from_secs(10)).await;
-                let filter = Filter::new()
-                    .kinds([
-                        Kind::from(kirby_proto::KIND_KIRBY_COSIGN),
-                        Kind::from(kirby_proto::KIND_KIRBY_SHARE),
-                    ])
-                    .pubkey(self.me);
+                let filter = self.cosign_filter();
                 // The STABLE owner-retained subscription id (see `new`): re-subscribing -- whether
                 // from a cancelled-then-retried init, the pool's auto-resubscribe on reconnect, the
                 // periodic re-arm, or the CLOSED-bounce -- reuses the SAME id (an idempotent
@@ -2569,6 +2607,13 @@ impl RelayConn for NostrRelayConn {
                     message: RelayMessage::Closed { subscription_id, message },
                     ..
                 }) if subscription_id.as_ref() == &self.sub_id => {
+                    // NO await between consuming the CLOSED and returning (codex P2): the owner
+                    // (the hub actor) races this future in a `select!`, so an await here could be
+                    // cancelled AFTER the notification was consumed -- swallowing the typed error
+                    // and the route poison. The bounce re-REQ is therefore SPAWNED fire-and-forget
+                    // (it runs to completion on the owner's runtime regardless of cancellation),
+                    // rate-limited so a relay that CLOSEs every re-REQ cannot make us spin; the
+                    // periodic rearmer tick recovers in every case.
                     let now = tokio::time::Instant::now();
                     let bounce_due = rearm
                         .last_bounce
@@ -2576,13 +2621,24 @@ impl RelayConn for NostrRelayConn {
                         .unwrap_or(true);
                     if bounce_due {
                         rearm.last_bounce = Some(now);
-                        rearm.rearmer.tick().await;
+                        let client = self.client.clone();
+                        let sub_id = self.sub_id.clone();
+                        let filter = self.cosign_filter();
+                        tokio::spawn(async move {
+                            if let Err(e) = client.subscribe_with_id(sub_id, filter, None).await {
+                                tracing::warn!(
+                                    error = %e,
+                                    "NostrRelayConn: CLOSED-bounce re-arm failed (the periodic \
+                                     re-arm tick will retry)"
+                                );
+                            }
+                        });
                     }
                     tracing::warn!(
                         sub = %self.sub_id,
                         relay_message = %message,
                         bounced = bounce_due,
-                        "NostrRelayConn: the relay CLOSED the co-sign subscription; re-armed and \
+                        "NostrRelayConn: the relay CLOSED the co-sign subscription; re-arming and \
                          surfacing the typed loud failure to in-flight ceremonies"
                     );
                     return Err(anyhow::Error::new(CosignSubscriptionClosed {
@@ -4623,9 +4679,42 @@ mod tests {
             .expect("post-CLOSED reply must route: the hub survived the CLOSED and recovered");
         assert_eq!(got.session_id, 9, "the recovery reply is the legitimate frame");
         assert_eq!(got.payload, vec![1, 2, 3]);
+
+        // STALE-POISON FENCE (codex P1): a CLOSED that lands while NO ceremony is blocked must
+        // NOT fail a LATER ceremony. The signing route is persistent (lives for the hub), so the
+        // poison queues in its channel; the next round's `send` must DRAIN it (anything queued
+        // before a request goes out cannot be that request's reply).
+        tx.send(Err(CosignSubscriptionClosed {
+            relay_message: "error: idle-time bounce".to_string(),
+        }))
+        .expect("push an idle-time CLOSED (nothing blocked in recv)");
+        std::thread::sleep(Duration::from_millis(200)); // let the actor queue the poison
+        let request = CoSignEvent {
+            session_id: 10,
+            from: crate::remote_holder::coordinator_id(),
+            round: crate::remote_holder::ROUND_COMMIT_REQUEST,
+            payload: Vec::new(),
+        };
+        signing.send(request).expect("a later ceremony round sends (drains stale frames)");
+        let late_reply = CoSignEvent {
+            session_id: 10,
+            from: GuardianId::try_from(2u16).unwrap(),
+            round: kirby_custody::seam::ROUND_COMMITMENT,
+            payload: vec![4, 5, 6],
+        };
+        let late_frame = encode_cosign_frame(AGENT, &late_reply, coordinator.public_key(), &holder)
+            .expect("encode the later ceremony's reply");
+        tx.send(Ok(late_frame)).expect("push the later ceremony's reply");
+        let got_late = signing.recv().expect(
+            "a ceremony started AFTER an idle-time CLOSED must not eat the stale poison -- \
+             the send-side drain scopes poison to in-flight recvs",
+        );
+        assert_eq!(got_late.session_id, 10, "the later ceremony got ITS reply, not stale poison");
+        assert_eq!(got_late.payload, vec![4, 5, 6]);
         println!(
             "CLOSED-POISON PASS: in-flight signing + probe recvs failed typed in {elapsed:?} \
-             (<<30s wire timeout); wire-injected poison dropped; hub survived and a later reply routed"
+             (<<30s wire timeout); wire-injected poison dropped; hub survived; a later reply \
+             routed; idle-time poison drained at the next send"
         );
     }
 
