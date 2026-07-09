@@ -1175,7 +1175,13 @@ impl ShareSinkClient {
                         return;
                     }
                 };
-                rt.block_on(ShareSinkActor::run(conn, outbound_rx, reply_tx, actor_agent));
+                rt.block_on(ShareSinkActor::run(
+                    conn,
+                    outbound_rx,
+                    reply_tx,
+                    actor_agent,
+                    holder_pubkey,
+                ));
             })
             .context("spawn the share-sink actor thread")?;
         Ok(Self {
@@ -1276,6 +1282,7 @@ impl ShareSinkActor {
         mut outbound_rx: UnboundedReceiver<Event>,
         reply_tx: StdSender<ShareFrame>,
         agent_id: String,
+        holder_pubkey: PublicKey,
     ) {
         loop {
             tokio::select! {
@@ -1289,8 +1296,21 @@ impl ShareSinkActor {
                 },
                 res = conn.next_event() => match res {
                     Ok(event) => {
-                        if let Ok((frame, _sender)) = decode_share_frame(&event) {
-                            if frame.agent_id() == agent_id {
+                        if let Ok((frame, sender)) = decode_share_frame(&event) {
+                            // SENDER-AUTH: accept a reply ONLY from THIS sink's holder transport
+                            // key (the signed event's verified author). Anyone on a shared relay
+                            // can publish a well-formed `ShipAck`/`HasReply` addressed to the
+                            // dealer; without this bind, a rogue could forge a durable-seal ACK
+                            // or a positive possession attestation for a holder that never sealed
+                            // the share -- and the identity anchor would be written over it.
+                            if sender != holder_pubkey {
+                                tracing::warn!(
+                                    agent_id,
+                                    sender = %sender.to_hex(),
+                                    expected = %holder_pubkey.to_hex(),
+                                    "share sink: dropped a reply frame not signed by this sink's holder"
+                                );
+                            } else if frame.agent_id() == agent_id {
                                 let _ = reply_tx.send(frame);
                             }
                         }
@@ -1331,6 +1351,18 @@ impl RemoteShareSink {
             label: label.into(),
             client,
         })
+    }
+
+    /// REACHABILITY PREFLIGHT: round-trip a possession query and REQUIRE an authenticated reply
+    /// -- `Ok(present)` proves the holder is LIVE (present or absent both do); `Err` means it is
+    /// unreachable (no authenticated reply within the timeout). The distributed provisioner runs
+    /// this against EVERY holder BEFORE any keygen or shipment, so an unreachable holder aborts
+    /// the provision with NO share stranded on the reachable ones (whose no-clobber guard would
+    /// otherwise wedge the retry). Distinct from [`ShareSink::has_share`], which flattens
+    /// unreachable and absent into `false` (correct for the reload gate, useless as a liveness
+    /// probe).
+    pub fn preflight_attest(&self, idx: u16) -> anyhow::Result<bool> {
+        self.client.query(idx)
     }
 }
 
@@ -1389,6 +1421,26 @@ pub fn provision_distributed_over_relay<C: RelayConn>(
         &crate::keyset_provisioning::HolderPlacement,
     ) -> anyhow::Result<C>,
 ) -> anyhow::Result<crate::frost_identity::FrostIdentity> {
+    // DISTINCT HOLDERS, not merely distinct address STRINGS (codex P1): `pk@relay1` and
+    // `pk@relay2` pass the manifest's string-distinctness check but name ONE holder transport
+    // key -- shipping both would put 2 (>= MIN_SIGNERS) shares behind one endpoint, collapsing
+    // the threshold the distribution exists to enforce. Reject BEFORE any side effect.
+    {
+        let mut seen: HashMap<PublicKey, &str> = HashMap::new();
+        for h in &placement.holders {
+            let (pk, _relays) = parse_holder_address(&h.address)?;
+            if let Some(prev) = seen.insert(pk, &h.label) {
+                anyhow::bail!(
+                    "placement holders {prev:?} and {:?} name the same holder transport pubkey \
+                     {} -- one holder would hold two shares, collapsing the 2-of-3 threshold \
+                     behind a single endpoint (refusing)",
+                    h.label,
+                    pk.to_hex()
+                );
+            }
+        }
+    }
+
     let mut sinks: Vec<RemoteShareSink> = Vec::with_capacity(placement.holders.len());
     for h in &placement.holders {
         let conn = connect(h).with_context(|| {
@@ -1408,6 +1460,22 @@ pub fn provision_distributed_over_relay<C: RelayConn>(
         .with_context(|| format!("start the remote share sink for holder {:?}", h.label))?;
         sinks.push(sink);
     }
+
+    // REACHABILITY PREFLIGHT (codex P2), before ANY keygen or shipment: every holder must answer
+    // an authenticated possession query (present or absent both prove liveness). Without this, a
+    // dead LAST holder would abort the provision AFTER the earlier holders sealed shares of the
+    // now-abandoned keyset -- shares their no-clobber guard refuses to replace, wedging the retry
+    // until manual remote cleanup. With it, an unreachable holder aborts with NO side effect.
+    for (h, sink) in placement.holders.iter().zip(&sinks) {
+        sink.preflight_attest(h.identifier).with_context(|| {
+            format!(
+                "holder {:?} (identifier {}) at {:?} did not answer the provisioning preflight \
+                 -- refusing to run keygen or ship any share (fail closed; nothing was stranded)",
+                h.label, h.identifier, h.address
+            )
+        })?;
+    }
+
     let dyn_sinks: Vec<&dyn ShareSink> = sinks.iter().map(|s| s as &dyn ShareSink).collect();
     crate::keyset_provisioning::provision_keyset_distributed(keystore_dir, placement, &dyn_sinks)
 }
@@ -3047,10 +3115,13 @@ mod tests {
         println!("PROVISION-DISTRIBUTED PASS: placement.json (0600) written; all 3 holders attest; keystore not locally loadable; no plaintext share on the wire");
     }
 
-    /// PROVISION-DISTRIBUTED FAILS CLOSED: with holder 1 UNREACHABLE (its address names a
+    /// PROVISION-DISTRIBUTED FAILS CLOSED: with the LAST holder UNREACHABLE (its address names a
     /// transport pubkey with no live server), the provision Errs, NO identity anchor is written
-    /// (the next attempt cleanly regenerates -- no identity was established), and the reachable
-    /// holders were never shipped a share of the aborted keyset.
+    /// (the next attempt cleanly regenerates -- no identity was established), and the REACHABLE
+    /// holders were never shipped a share of the aborted keyset. Placing the dead holder LAST is
+    /// the tooth for the REACHABILITY PREFLIGHT (codex P2): without a preflight, holders 1 and 2
+    /// would seal shares of the aborted keyset -- stranded shares their no-clobber guard refuses
+    /// to replace on the retry, wedging the agent until manual remote cleanup.
     #[test]
     fn provision_distributed_fails_closed_when_a_holder_is_unreachable() {
         use crate::keyset_provisioning::{
@@ -3059,18 +3130,19 @@ mod tests {
 
         let relay = InMemoryRelay::new();
         let dealer = Keys::generate();
-        let unreachable = Keys::generate(); // holder 1: NO server registered on the relay.
+        let unreachable = Keys::generate(); // holder 3: NO server registered on the relay.
         let live: Vec<Keys> = (0..2).map(|_| Keys::generate()).collect();
         let bases: Vec<PathBuf> =
-            (2..=3).map(|i| temp_keystore_base(&format!("pd-fc-holder-{i}"))).collect();
+            (1..=2).map(|i| temp_keystore_base(&format!("pd-fc-holder-{i}"))).collect();
         let mut servers = Vec::new();
         for (h, base) in live.iter().zip(bases.iter()) {
             servers.push(spawn_share_sink_server(&relay, h, base));
         }
 
         let keystore = temp_keystore_base("pd-fc-anchor");
-        let mut addresses = vec![format!("{}@inmem", unreachable.public_key().to_hex())];
-        addresses.extend(live.iter().map(|h| format!("{}@inmem", h.public_key().to_hex())));
+        let mut addresses: Vec<String> =
+            live.iter().map(|h| format!("{}@inmem", h.public_key().to_hex())).collect();
+        addresses.push(format!("{}@inmem", unreachable.public_key().to_hex()));
         let roster: Vec<HolderRosterEntry> = addresses
             .iter()
             .enumerate()
@@ -3106,10 +3178,11 @@ mod tests {
         );
         assert!(!keystore_loadable_at(&keystore), "the aborted keystore must not be loadable");
 
-        // The live holders were never shipped a share of the aborted keyset (shipment aborts at
-        // the FIRST unreachable holder, in identifier order).
+        // The LIVE holders were never shipped a share of the aborted keyset: the reachability
+        // preflight aborts BEFORE any keygen/shipment, so no reachable holder is left holding a
+        // stranded share its no-clobber guard would refuse to replace on the retry.
         for (i, h) in live.iter().enumerate() {
-            let idx = (i + 2) as u16;
+            let idx = (i + 1) as u16;
             let sink = RemoteShareSink::start(
                 relay.endpoint(dealer.public_key()),
                 dealer.clone(),
@@ -3134,6 +3207,113 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&keystore);
         println!("PROVISION-DISTRIBUTED FAIL-CLOSED PASS: unreachable holder -> Err, no anchor, no stray shares");
+    }
+
+    /// TWO SHARES BEHIND ONE HOLDER (codex P1): distinct address STRINGS are not distinct
+    /// HOLDERS -- `pk@relay1` and `pk@relay2` name the SAME holder transport key, so shipping
+    /// both would put 2 >= MIN_SIGNERS shares behind one endpoint (the threshold collapse the
+    /// distribution exists to prevent). The provision must REJECT the roster BEFORE any wire
+    /// activity or keystore side effect.
+    #[test]
+    fn provision_distributed_rejects_two_shares_behind_one_holder_pubkey() {
+        use crate::keyset_provisioning::{placement_from_roster, HolderRosterEntry};
+
+        let relay = InMemoryRelay::new();
+        let dealer = Keys::generate();
+        let dup = Keys::generate();
+        let other = Keys::generate();
+        let roster = vec![
+            HolderRosterEntry {
+                label: "holder-1".into(),
+                address: format!("{}@ws://relay-1:7777", dup.public_key().to_hex()),
+            },
+            HolderRosterEntry {
+                label: "holder-2".into(),
+                // SAME transport pubkey, different relay suffix: one holder, two shares.
+                address: format!("{}@ws://relay-2:7777", dup.public_key().to_hex()),
+            },
+            HolderRosterEntry {
+                label: "holder-3".into(),
+                address: format!("{}@ws://relay-3:7777", other.public_key().to_hex()),
+            },
+        ];
+        // The raw-string distinctness check passes (the manifest LOOKS valid)...
+        let placement = placement_from_roster(&roster).expect("distinct address strings parse");
+
+        let keystore = temp_keystore_base("pd-dup-anchor");
+        // ...but the transport layer must see through it and refuse.
+        let result = provision_distributed_over_relay(
+            &keystore,
+            AGENT,
+            &dealer,
+            &placement,
+            Duration::from_millis(400),
+            |_| Ok(relay.endpoint(dealer.public_key())),
+        );
+        let err = match result {
+            Ok(_) => panic!("two placement entries behind ONE holder pubkey must be refused"),
+            Err(e) => e,
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("same") || msg.contains("duplicate") || msg.contains("two shares"),
+            "the error must name the duplicate holder, got: {msg}"
+        );
+        assert!(
+            relay.wire_snapshot().is_empty(),
+            "the refusal must happen BEFORE any wire activity (no frame published)"
+        );
+        assert!(
+            !keystore.exists() || !keystore.join("placement.json").exists(),
+            "the refusal must leave no placement.json behind"
+        );
+        let _ = std::fs::remove_dir_all(&keystore);
+        println!("PROVISION-DISTRIBUTED DUP-HOLDER PASS: pk@relay1 + pk@relay2 refused before any side effect");
+    }
+
+    /// SENDER-AUTH ON HOLDER REPLIES (codex P1): a `RemoteShareSink` must accept ACK/attestation
+    /// replies ONLY from ITS holder's transport pubkey. A rogue key on the shared relay that
+    /// publishes a well-formed, signed `HasReply { present: true }` (or `ShipAck { ok: true }`)
+    /// addressed to the dealer must be IGNORED -- otherwise an attacker can make an unreachable
+    /// holder look provisioned and the anchor gets written without the share ever being sealed.
+    #[test]
+    fn share_sink_ignores_replies_not_signed_by_its_holder() {
+        let relay = InMemoryRelay::new();
+        let dealer = Keys::generate();
+        let holder = Keys::generate(); // the REAL holder: never started (no server).
+        let rogue = Keys::generate();
+
+        let sink = RemoteShareSink::start(
+            relay.endpoint(dealer.public_key()),
+            dealer.clone(),
+            AGENT,
+            &format!("{}@inmem", holder.public_key().to_hex()),
+            "holder-1",
+            Duration::from_millis(400),
+        )
+        .expect("start the sink");
+
+        // The rogue forges a positive attestation for share 1, signed with ITS OWN key,
+        // #p-addressed to the dealer (exactly what any relay participant can publish).
+        let forged = ShareFrame::HasReply { agent_id: AGENT.to_string(), idx: 1, present: true };
+        let forged_event = encode_share_frame(&forged, dealer.public_key(), &rogue)
+            .expect("the rogue can sign its own frame");
+        let rogue_conn = relay.endpoint(rogue.public_key());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("publish rt");
+        rt.block_on(rogue_conn.publish(forged_event)).expect("the relay carries the forgery");
+        // Give the sink's actor a moment to ingest (and drop) the forged frame.
+        std::thread::sleep(Duration::from_millis(100));
+
+        // The sink must NOT accept the forged attestation: with the real holder down, the query
+        // gets no authentic reply and times out to `false` (fail closed) -- never `true`.
+        assert!(
+            !sink.has_share(1),
+            "a forged HasReply from a non-holder key must be IGNORED (sender-auth on replies)"
+        );
+        println!("SHARE-SINK SENDER-AUTH PASS: a rogue-signed HasReply is dropped; has_share stays fail-closed");
     }
 
     /// ENDPOINT AUTH (PIECE 1): a holder gated by [`coordinator_authorizer`] ACCEPTS a co-sign
