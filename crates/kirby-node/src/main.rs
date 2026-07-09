@@ -319,6 +319,37 @@ enum Command {
         #[arg(long)]
         amount_sats: u64,
     },
+    /// Provision a per-agent 2-of-3 FROST keyset whose shares live on REMOTE holders: run
+    /// trusted-dealer keygen, ship each share NIP-44-SEALED over the co-sign relay to that
+    /// holder's RUNNING share-sink server (awaiting its durable-seal ACK), and write
+    /// `placement.json` (the holder roster the sign path dials) beside the node-local anchor.
+    /// GATED on `identity.distributed_signing_enabled = true` in the config (default FALSE):
+    /// with the flag off this command REFUSES (fail closed) and nothing else changes. Every
+    /// holder is REAL-REMOTE — an unreachable holder aborts the provision before any identity
+    /// anchor is written. Touches ONLY the FROST keystore surface (never treasury/spend).
+    ProvisionDistributed {
+        /// The kirby.toml naming this node's identity (dealer transport key) + relay. Omit to
+        /// use ./kirby.toml / zero-config defaults.
+        #[arg(long)]
+        config: Option<std::path::PathBuf>,
+        /// The agent whose keyset is provisioned (binds the share frames + the holder-side
+        /// per-agent store).
+        #[arg(long)]
+        agent_id: String,
+        /// The node-local keystore dir for the anchor + placement.json. Falls back to the
+        /// config's `identity.frost_keystore_dir`; REQUIRED via one of the two (no guessed
+        /// default — the sign path must find the same dir).
+        #[arg(long)]
+        keystore_dir: Option<std::path::PathBuf>,
+        /// One placement holder per flag, EXACTLY 3, in identifier order (holder i holds share
+        /// i): `label=<holder_transport_pubkey_hex>@<relay_csv>`. Labels + addresses must be
+        /// distinct (no holder may hold two shares).
+        #[arg(long = "holder")]
+        holders: Vec<String>,
+        /// Per-wire-call budget (seconds) awaiting a holder's seal-ACK / attestation.
+        #[arg(long, default_value_t = 30)]
+        timeout_secs: u64,
+    },
     /// INTERNAL (not for direct use): the privileged eBPF egress-byte meter, run
     /// by the daemon through sudo (the D-7 path) because loading and attaching
     /// eBPF needs CAP_BPF the unprivileged daemon lacks. It loads the embedded TC
@@ -630,6 +661,10 @@ fn main() -> anyhow::Result<()> {
             init_tracing();
             run_fund_wallet_cmd(config, amount_sats)
         }
+        Command::ProvisionDistributed { config, agent_id, keystore_dir, holders, timeout_secs } => {
+            init_tracing();
+            run_provision_distributed_cmd(config, agent_id, keystore_dir, holders, timeout_secs)
+        }
         Command::EbpfEgress { iface, tick_ms } => run_ebpf_egress(iface, tick_ms),
     }
 }
@@ -732,6 +767,95 @@ fn validate_fund_wallet_config(config: &kirby_node::config::KirbyConfig) -> anyh
 /// wallet-open seam ([`mint_rig::open_persistent_wallet`] + the [`mint_rig::WalletKey`] seed seam)
 /// and the rail's mint dance ([`mint_rig::mint_into_wallet_operator_pays`]) verbatim, so the
 /// minted proofs land in the exact store, under the exact seed, the boot path later reads.
+/// The `provision-distributed` ON-gate: distributed provisioning engages ONLY when the config
+/// EXPLICITLY sets `identity.distributed_signing_enabled = true` (default FALSE). With the flag
+/// off this is a LOUD refusal — never a silent co-located fallback, and no relay/keystore side
+/// effect. Split out (not inlined) so the gate is unit-testable without a relay.
+fn ensure_distributed_provisioning_enabled(
+    config: &kirby_node::config::KirbyConfig,
+) -> anyhow::Result<()> {
+    if !config.identity.distributed_signing_enabled {
+        anyhow::bail!(
+            "provision-distributed is gated on `identity.distributed_signing_enabled = true` in \
+             the config (it defaults FALSE). Refusing to provision a distributed keyset the sign \
+             path could not engage (fail closed; no relay or keystore side effect)."
+        );
+    }
+    Ok(())
+}
+
+/// `kirby-node provision-distributed`: the production entry point for
+/// `provision_keyset_distributed`. Loads the config, enforces the distributed-signing ON-gate,
+/// parses the 3-holder roster into the canonical placement, builds one REAL-REMOTE
+/// [`kirby_node::relay_transport::RemoteShareSink`] per holder over the relay, and provisions
+/// (or idempotently reloads) the agent's distributed keyset. Prints the evidence line (npub +
+/// keystore + placement path) on success.
+fn run_provision_distributed_cmd(
+    config_path: Option<std::path::PathBuf>,
+    agent_id: String,
+    keystore_dir: Option<std::path::PathBuf>,
+    holder_flags: Vec<String>,
+    timeout_secs: u64,
+) -> anyhow::Result<()> {
+    use kirby_node::config::{ConfigRole, KirbyConfig};
+    use kirby_node::keyset_provisioning::{parse_holder_roster_flag, placement_from_roster};
+    use kirby_node::nerve::NodeIdentity;
+    use kirby_node::relay_transport::{dealer_conn_for_holder, provision_distributed_over_relay};
+
+    // Validate as FleetHost (the dealer node role: no agent money path is exercised here).
+    let config = KirbyConfig::load_or_default(config_path.as_deref(), ConfigRole::FleetHost)?;
+
+    // THE HARD GATE, before any side effect: default-off, explicit opt-in only.
+    ensure_distributed_provisioning_enabled(&config)?;
+
+    // The node-local keystore dir (anchor + placement.json): --keystore-dir, else the config's
+    // per-agent FROST keystore. NO guessed default — the sign path must find the SAME dir.
+    let keystore_dir = keystore_dir
+        .or_else(|| config.identity.frost_keystore_dir.clone())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "no keystore dir: pass --keystore-dir or set `identity.frost_keystore_dir` in \
+                 the config (the sign path loads the placement from this exact dir)"
+            )
+        })?;
+
+    // The operator roster -> the canonical placement (exactly 3 distinct holders, fail closed).
+    let roster = holder_flags
+        .iter()
+        .map(|f| parse_holder_roster_flag(f))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let placement = placement_from_roster(&roster)?;
+
+    // The dealer transport identity = this node's stable Nostr key (the same key the fleet
+    // surface uses), so the holder-side `persist_authorized_coordinator` binds to this node.
+    let key_path = NodeIdentity::resolve_key_path(
+        config.identity.key_path.as_deref(),
+        &config.identity.treasury_dir(),
+    );
+    let node = NodeIdentity::load_or_create(&key_path)?;
+    let dealer_keys = node.keys().clone();
+    let dealer_pubkey = node.public_key();
+
+    let timeout = std::time::Duration::from_secs(timeout_secs.max(1));
+    let fallback_relay = config.relay.url.clone();
+    let identity = provision_distributed_over_relay(
+        &keystore_dir,
+        &agent_id,
+        &dealer_keys,
+        &placement,
+        timeout,
+        |h| dealer_conn_for_holder(dealer_pubkey, &h.address, &fallback_relay),
+    )?;
+
+    println!(
+        "provision-distributed OK: agent {agent_id} Q npub {} keystore {} placement {}",
+        identity.npub(),
+        keystore_dir.display(),
+        keystore_dir.join("placement.json").display()
+    );
+    Ok(())
+}
+
 #[tokio::main]
 async fn run_fund_wallet_cmd(
     config_path: Option<std::path::PathBuf>,
@@ -2768,6 +2892,89 @@ mod fund_wallet_cli_tests {
         // --amount-sats is required (no default); omitting it is a parse error.
         let res = Cli::try_parse_from(["kirby-node", "fund-wallet", "--config", "/tmp/kirby.toml"]);
         assert!(res.is_err(), "fund-wallet without --amount-sats must fail to parse");
+    }
+
+    /// `provision-distributed` parses: config + agent-id + keystore-dir + THREE repeated
+    /// `--holder label=address` flags + the timeout default. RED-on-revert: delete the
+    /// `ProvisionDistributed { .. }` variant (+ its dispatch arm) → clap no longer knows the
+    /// subcommand → this test fails (the production entry point rides on this parse).
+    #[test]
+    fn provision_distributed_parses_roster_flags() {
+        let cli = Cli::try_parse_from([
+            "kirby-node",
+            "provision-distributed",
+            "--config",
+            "/tmp/kirby.toml",
+            "--agent-id",
+            "agent-9",
+            "--keystore-dir",
+            "/tmp/frost/agent-9",
+            "--holder",
+            "holder-1=aa11@ws://relay-1:7777",
+            "--holder",
+            "holder-2=bb22@ws://relay-2:7777",
+            "--holder",
+            "holder-3=cc33@ws://relay-3:7777",
+        ])
+        .expect("provision-distributed with a 3-holder roster must parse");
+
+        match cli.command {
+            Some(Command::ProvisionDistributed {
+                config,
+                agent_id,
+                keystore_dir,
+                holders,
+                timeout_secs,
+            }) => {
+                assert_eq!(config.as_deref(), Some(std::path::Path::new("/tmp/kirby.toml")));
+                assert_eq!(agent_id, "agent-9");
+                assert_eq!(
+                    keystore_dir.as_deref(),
+                    Some(std::path::Path::new("/tmp/frost/agent-9"))
+                );
+                assert_eq!(holders.len(), 3, "three --holder flags accumulate");
+                assert_eq!(holders[0], "holder-1=aa11@ws://relay-1:7777");
+                assert_eq!(timeout_secs, 30, "the per-wire timeout defaults to 30s");
+            }
+            Some(_) => panic!("expected Command::ProvisionDistributed, got a different subcommand"),
+            None => panic!("expected Command::ProvisionDistributed, got no subcommand"),
+        }
+    }
+
+    /// `provision-distributed` requires --agent-id (no default): omitting it is a parse error.
+    #[test]
+    fn provision_distributed_requires_agent_id() {
+        let res = Cli::try_parse_from([
+            "kirby-node",
+            "provision-distributed",
+            "--holder",
+            "holder-1=aa@ws://r",
+        ]);
+        assert!(res.is_err(), "provision-distributed without --agent-id must fail to parse");
+    }
+
+    /// THE HARD GATE: `provision-distributed` REFUSES unless the config EXPLICITLY sets
+    /// `identity.distributed_signing_enabled = true`. The DEFAULT config (flag unset = FALSE)
+    /// must be refused — this test is also the tooth that fails if anyone ever flips the flag's
+    /// default to true.
+    #[test]
+    fn provision_distributed_refuses_unless_flag_explicitly_enabled() {
+        let default_cfg = kirby_node::config::KirbyConfig::default();
+        assert!(
+            !default_cfg.identity.distributed_signing_enabled,
+            "the distributed_signing_enabled default must stay FALSE (never flip it)"
+        );
+        assert!(
+            super::ensure_distributed_provisioning_enabled(&default_cfg).is_err(),
+            "the default (flag-off) config must be REFUSED (fail closed, no side effect)"
+        );
+
+        let mut enabled = default_cfg;
+        enabled.identity.distributed_signing_enabled = true;
+        assert!(
+            super::ensure_distributed_provisioning_enabled(&enabled).is_ok(),
+            "an explicitly enabled config must pass the gate"
+        );
     }
 }
 

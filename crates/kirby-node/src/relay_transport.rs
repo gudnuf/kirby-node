@@ -1362,6 +1362,78 @@ impl ShareSink for RemoteShareSink {
     }
 }
 
+/// The PRODUCTION ENTRY POINT for distributed provisioning (`kirby-node provision-distributed`):
+/// build ONE [`RemoteShareSink`] per placement holder over `connect` (each sink ships its one
+/// holder's share NIP-44-SEALED to that holder's running share-sink server and awaits the
+/// durable-seal ACK), then drive the tested
+/// [`crate::keyset_provisioning::provision_keyset_distributed`] -- which writes `placement.json`
+/// (0600) BEFORE the anchor, runs trusted-dealer keygen, ships share `i` to holder `i`, and
+/// writes the identity anchor LAST.
+///
+/// FAIL CLOSED: every sink is REAL-REMOTE (a [`RemoteShareSink`] over the relay). There is NO
+/// local-sealed fallback here -- a local sink would FAKE a distributed keystore (all shares on
+/// this box under a `placement.json` that claims otherwise). An unreachable holder surfaces as a
+/// ship/attest timeout `Err`, aborting the provision BEFORE the identity anchor exists, so the
+/// next attempt cleanly regenerates (no identity was established).
+///
+/// NO plaintext share crosses the wire: [`RemoteShareSink::put_share`] NIP-44-encrypts the share
+/// KeyPackage to the holder's transport pubkey, and the holder NEVER returns a share
+/// (`get_share` Errs by design; only the boolean `has_share` attestation crosses back).
+pub fn provision_distributed_over_relay<C: RelayConn>(
+    keystore_dir: &Path,
+    agent_id: &str,
+    dealer_keys: &Keys,
+    placement: &crate::keyset_provisioning::PlacementManifest,
+    timeout: Duration,
+    mut connect: impl FnMut(
+        &crate::keyset_provisioning::HolderPlacement,
+    ) -> anyhow::Result<C>,
+) -> anyhow::Result<crate::frost_identity::FrostIdentity> {
+    let mut sinks: Vec<RemoteShareSink> = Vec::with_capacity(placement.holders.len());
+    for h in &placement.holders {
+        let conn = connect(h).with_context(|| {
+            format!(
+                "connect the dealer relay conn for holder {:?} (identifier {}) at {:?}",
+                h.label, h.identifier, h.address
+            )
+        })?;
+        let sink = RemoteShareSink::start(
+            conn,
+            dealer_keys.clone(),
+            agent_id,
+            &h.address,
+            h.label.clone(),
+            timeout,
+        )
+        .with_context(|| format!("start the remote share sink for holder {:?}", h.label))?;
+        sinks.push(sink);
+    }
+    let dyn_sinks: Vec<&dyn ShareSink> = sinks.iter().map(|s| s as &dyn ShareSink).collect();
+    crate::keyset_provisioning::provision_keyset_distributed(keystore_dir, placement, &dyn_sinks)
+}
+
+/// Build the DEALER-side [`NostrRelayConn`] for one holder of a placement roster: subscribed
+/// `#p = <dealer transport pubkey>` (holder replies are addressed to the dealer) over the relays
+/// embedded in the holder's placement address (`<pubkey_hex>@<relay_csv>`), falling back to
+/// `fallback_relay` when the address names none. Errs on a malformed address or an empty
+/// effective relay set (fail closed: a sink with nowhere to publish is a configuration error).
+pub fn dealer_conn_for_holder(
+    dealer: PublicKey,
+    holder_address: &str,
+    fallback_relay: &str,
+) -> anyhow::Result<NostrRelayConn> {
+    let (_holder_pubkey, mut relays) = parse_holder_address(holder_address)?;
+    if relays.is_empty() {
+        anyhow::ensure!(
+            !fallback_relay.trim().is_empty(),
+            "holder address {holder_address:?} names no relay and no fallback relay is configured \
+             (fail closed: a sink with nowhere to publish cannot provision)"
+        );
+        relays = vec![fallback_relay.to_string()];
+    }
+    NostrRelayConn::new(dealer, relays)
+}
+
 /// Run a holder-side share-sink server loop: subscribe (via `conn`) to share frames `#p`-addressed
 /// to this holder, and for each `Ship` decrypt + seal it at rest under `keystore_base` (reusing
 /// `LocalSealedSink`) and ACK; for each `HasQuery` reply with a loadability attestation. The SIBLING
@@ -2120,37 +2192,50 @@ mod tests {
 
     // ----- An in-memory relay double: routes by `#p` + carries content opaque (the contract) ---
 
-    /// A shared in-memory relay: per-subscriber inbox keyed by the subscriber's pubkey. A
-    /// published event is delivered to the inbox of its `#p` recipient. It reads ONLY the `#p`
-    /// tag (a real relay's routing index) and NEVER the content -- the opacity contract that
-    /// lets a real relay drop into the `RelayConn` seam unchanged.
+    /// A shared in-memory relay: per-subscriber inboxes keyed by the subscriber's pubkey. A
+    /// published event is delivered to EVERY inbox registered for its `#p` recipient (a real
+    /// relay fans a matching event out to every live subscription with that filter -- e.g. the
+    /// three per-sink dealer connections `provision-distributed` stands up, all subscribed
+    /// `#p = dealer`). It reads ONLY the `#p` tag (a real relay's routing index) and NEVER the
+    /// content -- the opacity contract that lets a real relay drop into the `RelayConn` seam
+    /// unchanged. Every published event is also appended to ONE relay-wide `wire_log` (what a
+    /// relay OPERATOR sees), for the no-plaintext-crosses-the-wire teeth.
     #[derive(Clone)]
     struct InMemoryRelay {
-        inboxes: Arc<Mutex<HashMap<PublicKey, UnboundedSender<Event>>>>,
+        inboxes: Arc<Mutex<HashMap<PublicKey, Vec<UnboundedSender<Event>>>>>,
+        wire_log: Arc<Mutex<Vec<Event>>>,
     }
 
     impl InMemoryRelay {
         fn new() -> Self {
-            Self { inboxes: Arc::new(Mutex::new(HashMap::new())) }
+            Self {
+                inboxes: Arc::new(Mutex::new(HashMap::new())),
+                wire_log: Arc::new(Mutex::new(Vec::new())),
+            }
         }
 
         /// A connection bound to `me` (registers its inbox; events `#p`-addressed to `me` land here).
         fn endpoint(&self, me: PublicKey) -> InMemoryConn {
             let (tx, rx) = unbounded_channel();
-            self.inboxes.lock().unwrap().insert(me, tx);
+            self.inboxes.lock().unwrap().entry(me).or_default().push(tx);
             InMemoryConn {
                 inboxes: Arc::clone(&self.inboxes),
                 rx: tokio::sync::Mutex::new(rx),
-                wire_log: Arc::new(Mutex::new(Vec::new())),
+                wire_log: Arc::clone(&self.wire_log),
             }
+        }
+
+        /// A snapshot of EVERY event published through this relay (the operator's view).
+        fn wire_snapshot(&self) -> Vec<Event> {
+            self.wire_log.lock().unwrap().clone()
         }
     }
 
     /// One in-memory `RelayConn` endpoint. `publish` routes by `#p`; `next_event` pops this
-    /// endpoint's inbox. Every published event is also appended to a shared `wire_log` for the
-    /// opacity byte-check.
+    /// endpoint's inbox. Every published event is also appended to the relay-wide `wire_log` for
+    /// the opacity/no-plaintext byte-checks.
     struct InMemoryConn {
-        inboxes: Arc<Mutex<HashMap<PublicKey, UnboundedSender<Event>>>>,
+        inboxes: Arc<Mutex<HashMap<PublicKey, Vec<UnboundedSender<Event>>>>>,
         rx: tokio::sync::Mutex<UnboundedReceiver<Event>>,
         wire_log: Arc<Mutex<Vec<Event>>>,
     }
@@ -2162,11 +2247,13 @@ mod tests {
                 .ok_or_else(|| anyhow::anyhow!("in-memory relay: frame has no #p recipient"))?;
             let inboxes = self.inboxes.lock().unwrap();
             match inboxes.get(&to) {
-                Some(tx) => {
-                    let _ = tx.send(event);
+                Some(txs) if !txs.is_empty() => {
+                    for tx in txs {
+                        let _ = tx.send(event.clone());
+                    }
                     Ok(())
                 }
-                None => anyhow::bail!("in-memory relay: no subscriber for {}", to.to_hex()),
+                _ => anyhow::bail!("in-memory relay: no subscriber for {}", to.to_hex()),
             }
         }
 
@@ -2800,6 +2887,253 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
         println!("SHIPPED-SHARE-SIGNS PASS: a NIP-44-shipped, sealed-at-rest, reloaded share co-signs a Q-valid 2-of-3 (self-derived holder pubkeys)");
+    }
+
+    /// Recursively collect every `signing_share` value (the FROST secret scalar hex) from a
+    /// KeyPackage JSON value -- the byte-strings that MUST NEVER appear on the wire.
+    fn collect_signing_share_hexes(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Object(map) => {
+                for (k, val) in map {
+                    if k == "signing_share" {
+                        if let Some(s) = val.as_str() {
+                            out.push(s.to_string());
+                        }
+                    }
+                    collect_signing_share_hexes(val, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect_signing_share_hexes(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// THE PROVISION-DISTRIBUTED PRODUCTION PATH (happy path): `provision_distributed_over_relay`
+    /// against THREE real in-process holder share-sink servers (one per distinct holder key +
+    /// store) (1) mints an identity and writes `placement.json` (0600, 3 canonical entries)
+    /// beside the anchor; (2) every holder answers `has_share == true` for ITS share (fresh
+    /// attestation sinks, and the idempotent reload gate passes end-to-end with the SAME npub);
+    /// (3) the dealer keystore is NOT locally loadable (`keystore_loadable_at == false` -- no
+    /// share came home); and (4) NO plaintext share ever crossed the wire: every published frame
+    /// is scanned against every holder's unsealed KeyPackage JSON AND its secret `signing_share`
+    /// scalar (sealed/NIP-44 ciphertext only).
+    #[test]
+    fn provision_distributed_writes_placement_holders_attest_and_no_plaintext_crosses() {
+        use crate::keyset_provisioning::{
+            is_distributed_keystore, keystore_loadable_at, load_placement, placement_from_roster,
+            HolderRosterEntry,
+        };
+
+        let relay = InMemoryRelay::new();
+        let dealer = Keys::generate();
+        let holders: Vec<Keys> = (0..3).map(|_| Keys::generate()).collect();
+        let bases: Vec<PathBuf> =
+            (1..=3).map(|i| temp_keystore_base(&format!("pd-holder-{i}"))).collect();
+        let mut servers = Vec::new();
+        for (h, base) in holders.iter().zip(bases.iter()) {
+            servers.push(spawn_share_sink_server(&relay, h, base));
+        }
+
+        let keystore = temp_keystore_base("pd-anchor");
+        let roster: Vec<HolderRosterEntry> = holders
+            .iter()
+            .enumerate()
+            .map(|(i, h)| HolderRosterEntry {
+                label: format!("holder-{}", i + 1),
+                address: format!("{}@inmem", h.public_key().to_hex()),
+            })
+            .collect();
+        let placement = placement_from_roster(&roster).expect("roster -> canonical manifest");
+
+        // FIRST SPAWN over the relay: keygen + ship each share sealed + write the anchor last.
+        let identity = provision_distributed_over_relay(
+            &keystore,
+            AGENT,
+            &dealer,
+            &placement,
+            DEFAULT_WIRE_TIMEOUT,
+            |_h| Ok(relay.endpoint(dealer.public_key())),
+        )
+        .expect("distributed provisioning over the relay succeeds");
+
+        // (1) placement.json written beside the anchor: 3 canonical entries, 0600.
+        assert!(is_distributed_keystore(&keystore), "placement.json must mark the keystore distributed");
+        let written = load_placement(&keystore).expect("placement.json loads + validates");
+        assert_eq!(written, placement, "the persisted placement is the provided roster");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(keystore.join("placement.json"))
+                .expect("placement.json metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "placement.json must be 0600");
+        }
+
+        // (3) the dealer keystore holds NO local shares: not co-located-loadable.
+        assert!(
+            !keystore_loadable_at(&keystore),
+            "keystore_loadable_at must be FALSE for a distributed keystore (no share came home)"
+        );
+
+        // (2) all 3 holders attest has_share == true, each for ITS OWN identifier only.
+        for (i, h) in holders.iter().enumerate() {
+            let idx = (i + 1) as u16;
+            let sink = RemoteShareSink::start(
+                relay.endpoint(dealer.public_key()),
+                dealer.clone(),
+                AGENT,
+                &format!("{}@inmem", h.public_key().to_hex()),
+                format!("holder-{idx}"),
+                DEFAULT_WIRE_TIMEOUT,
+            )
+            .expect("attestation sink");
+            assert!(sink.has_share(idx), "holder {idx} must attest has_share == true");
+        }
+
+        // (2b) the idempotent reload path (anchor present -> has_share gate) returns the SAME Q.
+        let reloaded = provision_distributed_over_relay(
+            &keystore,
+            AGENT,
+            &dealer,
+            &placement,
+            DEFAULT_WIRE_TIMEOUT,
+            |_| Ok(relay.endpoint(dealer.public_key())),
+        )
+        .expect("idempotent distributed reload over the relay");
+        assert_eq!(reloaded.npub(), identity.npub(), "the reload must return the SAME sovereign Q");
+
+        // (4) NO plaintext share crossed the wire: scan EVERY published frame (the relay
+        // operator's view) against every holder's unsealed KeyPackage JSON + its secret scalar.
+        let frames = relay.wire_snapshot();
+        assert!(!frames.is_empty(), "the wire log must have captured the provisioning frames");
+        for (i, base) in bases.iter().enumerate() {
+            let idx = (i + 1) as u16;
+            let dir = holder_share_dir(base, AGENT);
+            let sealed = LocalSealedSink::open(&dir, AGENT.to_string()).expect("open holder store");
+            let plaintext = sealed.get_share(idx).expect("holder-side unseal of its own share");
+            let plaintext_str = String::from_utf8(plaintext.clone()).expect("KeyPackage JSON is utf8");
+            let value: serde_json::Value =
+                serde_json::from_slice(&plaintext).expect("KeyPackage JSON parses");
+            let mut secrets = Vec::new();
+            collect_signing_share_hexes(&value, &mut secrets);
+            assert!(!secrets.is_empty(), "the KeyPackage must carry a signing_share to guard");
+            for frame in &frames {
+                assert!(
+                    !frame.content.contains(&plaintext_str),
+                    "a wire frame must NEVER carry the plaintext KeyPackage JSON (holder {idx})"
+                );
+                for secret in &secrets {
+                    assert!(
+                        !frame.content.contains(secret.as_str()),
+                        "a wire frame must NEVER carry the secret signing_share scalar (holder {idx})"
+                    );
+                }
+            }
+        }
+
+        for (shutdown, thread) in servers {
+            let _ = shutdown.send(());
+            let _ = thread.join();
+        }
+        for base in &bases {
+            let _ = std::fs::remove_dir_all(base);
+        }
+        let _ = std::fs::remove_dir_all(&keystore);
+        println!("PROVISION-DISTRIBUTED PASS: placement.json (0600) written; all 3 holders attest; keystore not locally loadable; no plaintext share on the wire");
+    }
+
+    /// PROVISION-DISTRIBUTED FAILS CLOSED: with holder 1 UNREACHABLE (its address names a
+    /// transport pubkey with no live server), the provision Errs, NO identity anchor is written
+    /// (the next attempt cleanly regenerates -- no identity was established), and the reachable
+    /// holders were never shipped a share of the aborted keyset.
+    #[test]
+    fn provision_distributed_fails_closed_when_a_holder_is_unreachable() {
+        use crate::keyset_provisioning::{
+            keystore_loadable_at, placement_from_roster, HolderRosterEntry,
+        };
+
+        let relay = InMemoryRelay::new();
+        let dealer = Keys::generate();
+        let unreachable = Keys::generate(); // holder 1: NO server registered on the relay.
+        let live: Vec<Keys> = (0..2).map(|_| Keys::generate()).collect();
+        let bases: Vec<PathBuf> =
+            (2..=3).map(|i| temp_keystore_base(&format!("pd-fc-holder-{i}"))).collect();
+        let mut servers = Vec::new();
+        for (h, base) in live.iter().zip(bases.iter()) {
+            servers.push(spawn_share_sink_server(&relay, h, base));
+        }
+
+        let keystore = temp_keystore_base("pd-fc-anchor");
+        let mut addresses = vec![format!("{}@inmem", unreachable.public_key().to_hex())];
+        addresses.extend(live.iter().map(|h| format!("{}@inmem", h.public_key().to_hex())));
+        let roster: Vec<HolderRosterEntry> = addresses
+            .iter()
+            .enumerate()
+            .map(|(i, a)| HolderRosterEntry {
+                label: format!("holder-{}", i + 1),
+                address: a.clone(),
+            })
+            .collect();
+        let placement = placement_from_roster(&roster).expect("roster -> manifest");
+
+        let result = provision_distributed_over_relay(
+            &keystore,
+            AGENT,
+            &dealer,
+            &placement,
+            Duration::from_millis(400),
+            |_| Ok(relay.endpoint(dealer.public_key())),
+        );
+        let err = match result {
+            Ok(_) => panic!("an unreachable holder must abort the provision (fail closed)"),
+            Err(e) => e,
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("share") || msg.contains("holder") || msg.contains("timed out"),
+            "the error must name the failed share shipment, got: {msg}"
+        );
+
+        // NO identity was established: the anchor is absent, the keystore is not loadable.
+        assert!(
+            !keystore.join("group_pubkeys.json").exists(),
+            "no identity anchor may be written when a holder is unreachable (fail closed)"
+        );
+        assert!(!keystore_loadable_at(&keystore), "the aborted keystore must not be loadable");
+
+        // The live holders were never shipped a share of the aborted keyset (shipment aborts at
+        // the FIRST unreachable holder, in identifier order).
+        for (i, h) in live.iter().enumerate() {
+            let idx = (i + 2) as u16;
+            let sink = RemoteShareSink::start(
+                relay.endpoint(dealer.public_key()),
+                dealer.clone(),
+                AGENT,
+                &format!("{}@inmem", h.public_key().to_hex()),
+                format!("holder-{idx}"),
+                DEFAULT_WIRE_TIMEOUT,
+            )
+            .expect("attestation sink");
+            assert!(
+                !sink.has_share(idx),
+                "live holder {idx} must hold NO share of the aborted keyset"
+            );
+        }
+
+        for (shutdown, thread) in servers {
+            let _ = shutdown.send(());
+            let _ = thread.join();
+        }
+        for base in &bases {
+            let _ = std::fs::remove_dir_all(base);
+        }
+        let _ = std::fs::remove_dir_all(&keystore);
+        println!("PROVISION-DISTRIBUTED FAIL-CLOSED PASS: unreachable holder -> Err, no anchor, no stray shares");
     }
 
     /// ENDPOINT AUTH (PIECE 1): a holder gated by [`coordinator_authorizer`] ACCEPTS a co-sign

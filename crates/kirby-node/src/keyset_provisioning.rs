@@ -1052,6 +1052,58 @@ impl PlacementManifest {
     }
 }
 
+/// One operator-declared holder roster entry (the CLI surface of a [`HolderPlacement`], before
+/// an identifier is assigned): a distinct holder label + the transport address the provisioner
+/// ships that holder's share to (and the sign path later dials). Parsed from a repeated
+/// `--holder label=address` flag by [`parse_holder_roster_flag`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HolderRosterEntry {
+    /// The stable holder label (the seal domain separator; distinct per holder).
+    pub label: String,
+    /// The transport address (`<holder_transport_pubkey_hex>@<relay_csv>`), opaque here.
+    pub address: String,
+}
+
+/// Parse one `--holder` flag value of the form `label=address` into a [`HolderRosterEntry`].
+/// Fails LOUD on a missing `=` or an empty label/address (a silent default would provision a
+/// share to nowhere). Only the FIRST `=` splits, so an address may itself contain `=`.
+pub fn parse_holder_roster_flag(flag: &str) -> anyhow::Result<HolderRosterEntry> {
+    let (label, address) = flag.split_once('=').ok_or_else(|| {
+        anyhow::anyhow!("--holder must be `label=address`, got {flag:?} (no `=`)")
+    })?;
+    let (label, address) = (label.trim(), address.trim());
+    if label.is_empty() {
+        anyhow::bail!("--holder {flag:?} has an empty label");
+    }
+    if address.is_empty() {
+        anyhow::bail!("--holder {flag:?} has an empty address");
+    }
+    Ok(HolderRosterEntry { label: label.to_string(), address: address.to_string() })
+}
+
+/// Build the canonical [`PlacementManifest`] from an operator roster: exactly [`SHARE_COUNT`]
+/// entries, assigned FROST identifiers 1..=[`SHARE_COUNT`] IN ROSTER ORDER (entry `i` holds
+/// share `i+1`), then shape-validated (distinct non-empty labels AND addresses -- the
+/// no-holder-holds-two-shares invariant). The validated manifest is what
+/// [`provision_keyset_distributed`] persists as `placement.json`.
+pub fn placement_from_roster(roster: &[HolderRosterEntry]) -> anyhow::Result<PlacementManifest> {
+    let manifest = PlacementManifest {
+        holders: roster
+            .iter()
+            .enumerate()
+            .map(|(i, e)| HolderPlacement {
+                identifier: (i + 1) as u16,
+                label: e.label.clone(),
+                address: e.address.clone(),
+            })
+            .collect(),
+    };
+    manifest
+        .validate_shape()
+        .context("the holder roster does not form a valid placement")?;
+    Ok(manifest)
+}
+
 /// The placement-manifest path inside a keystore dir.
 fn placement_path(keystore_dir: &Path) -> PathBuf {
     keystore_dir.join(PLACEMENT_FILE)
@@ -3030,5 +3082,67 @@ mod tests {
         let _ = h1.join();
         let _ = h3.join();
         println!("INC2a ANY-AVAILABLE PASS: holder 2 down -> subset [1,3] still signed a Q-valid event over the real relay");
+    }
+
+    /// PROVISION-DISTRIBUTED CLI SURFACE: a `--holder label=address` flag parses into a
+    /// [`HolderRosterEntry`]; a malformed flag (no `=`, empty label, empty address) is a LOUD
+    /// error (never a share provisioned to nowhere). Only the FIRST `=` splits, so an address
+    /// containing `=` survives.
+    #[test]
+    fn holder_roster_flag_parses_label_and_address() {
+        let e = parse_holder_roster_flag("holder-1=abcd1234@ws://relay-1:7777")
+            .expect("a well-formed label=address flag parses");
+        assert_eq!(e.label, "holder-1");
+        assert_eq!(e.address, "abcd1234@ws://relay-1:7777");
+
+        // Only the first `=` splits (an address may contain `=`, e.g. a query param).
+        let e2 = parse_holder_roster_flag("h2=pk@ws://r?x=y").expect("first-= split");
+        assert_eq!(e2.label, "h2");
+        assert_eq!(e2.address, "pk@ws://r?x=y");
+
+        assert!(parse_holder_roster_flag("no-equals-here").is_err(), "missing `=` must fail loud");
+        assert!(parse_holder_roster_flag("=addr-only").is_err(), "empty label must fail loud");
+        assert!(parse_holder_roster_flag("label-only=").is_err(), "empty address must fail loud");
+        assert!(parse_holder_roster_flag("  =  ").is_err(), "whitespace-only parts must fail loud");
+        println!("ROSTER-FLAG PASS: label=address parses; malformed flags fail loud");
+    }
+
+    /// PROVISION-DISTRIBUTED ROSTER -> MANIFEST: exactly 3 distinct entries become the canonical
+    /// placement (identifiers 1..=3 in roster order); a short roster, a duplicate label, or a
+    /// duplicate address is REJECTED (the no-holder-holds-two-shares invariant, fail closed
+    /// before any keygen).
+    #[test]
+    fn placement_from_roster_builds_canonical_manifest_and_rejects_bad_rosters() {
+        let entry = |l: &str, a: &str| HolderRosterEntry { label: l.into(), address: a.into() };
+        let good = vec![
+            entry("holder-1", "aa@ws://r1"),
+            entry("holder-2", "bb@ws://r2"),
+            entry("holder-3", "cc@ws://r3"),
+        ];
+        let manifest = placement_from_roster(&good).expect("3 distinct holders build a manifest");
+        assert_eq!(manifest.holders.len(), 3);
+        for (i, h) in manifest.holders.iter().enumerate() {
+            assert_eq!(h.identifier, (i + 1) as u16, "identifiers are 1..=3 in roster order");
+            assert_eq!(h.label, good[i].label);
+            assert_eq!(h.address, good[i].address);
+        }
+
+        assert!(
+            placement_from_roster(&good[..2]).is_err(),
+            "fewer than SHARE_COUNT holders must be rejected"
+        );
+        let dup_label = vec![
+            entry("holder-1", "aa@ws://r1"),
+            entry("holder-1", "bb@ws://r2"),
+            entry("holder-3", "cc@ws://r3"),
+        ];
+        assert!(placement_from_roster(&dup_label).is_err(), "duplicate labels must be rejected");
+        let dup_addr = vec![
+            entry("holder-1", "aa@ws://r1"),
+            entry("holder-2", "aa@ws://r1"),
+            entry("holder-3", "cc@ws://r3"),
+        ];
+        assert!(placement_from_roster(&dup_addr).is_err(), "duplicate addresses must be rejected");
+        println!("ROSTER-MANIFEST PASS: canonical identifiers assigned; short/dup rosters rejected");
     }
 }
